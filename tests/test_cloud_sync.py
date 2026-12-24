@@ -1541,6 +1541,25 @@ class TestRedTeamRegressions(unittest.TestCase):
                 env = adb._base_env()
                 self.assertNotIn("ADB_SERVER_SOCKET", env)
 
+    def test_keyguard_check_reads_current_user_trust_line_not_user0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root, "bob", uid=10, transport="adb"),))
+            adb = AdbController(cfg)
+
+            def fake_shell(_serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                if "dumpsys window policy" in cmd:
+                    return 0, "mIsShowing=false", ""
+                if "dumpsys window |" in cmd:
+                    return 0, "", ""
+                if "current" in cmd and "dumpsys trust" in cmd:
+                    return 0, ' User "Secondary" (id=10, flags=0x10) (current): trusted=0, trustManaged=0, deviceLocked=0', ""
+                # Non-current fallback would return User 0 locked!
+                return 0, ' User "Owner" (id=0, flags=0x13): trusted=0, trustManaged=0, deviceLocked=1', ""
+
+            with patch.object(adb, "_shell", side_effect=fake_shell):
+                self.assertFalse(adb._is_keyguard_locked("S1"))
+
 
 if __name__ == "__main__":
     unittest.main()

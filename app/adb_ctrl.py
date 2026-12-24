@@ -951,7 +951,9 @@ class AdbController:
         _, out2, _ = self._shell(serial, "dumpsys window | grep -E 'mDreamingLockscreen=|mShowingLockscreen='")
         if ("mDreamingLockscreen=true" in out2) or ("mShowingLockscreen=true" in out2):
             return True
-        _, out3, _ = self._shell(serial, "dumpsys trust | grep -m1 'deviceLocked='")
+        _, out3, _ = self._shell(serial, "dumpsys trust | grep -E '\\(current\\).*deviceLocked=' | head -n 1")
+        if not out3:
+            _, out3, _ = self._shell(serial, "dumpsys trust | grep -m1 'deviceLocked='")
         if ("deviceLocked=1" in out3) or ("deviceLocked=true" in out3.lower()):
             return True
         # Fail-closed: require explicit positive unlocked evidence (never assume unlocked on unexpected output format!)
