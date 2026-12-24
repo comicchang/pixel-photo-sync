@@ -19,7 +19,6 @@ services:
       - /volume1/homes/bob/Photos:/sources/bob:ro
       - /dev/bus/usb:/dev/bus/usb
       - ./profiles.json:/config/profiles.json:ro
-      - ./syncthing-config:/syncthing-config:ro
       - ./staging:/staging
       - ./work:/work
       - ./data:/data
@@ -29,23 +28,3 @@ services:
       options:
         max-size: "20m"
         max-file: "5"
-
-  pixel-syncthing:
-    build:
-      context: .
-      dockerfile: Dockerfile.syncthing
-    image: pixel-syncthing:local
-    container_name: pixel-syncthing
-    restart: unless-stopped
-    network_mode: host
-    environment:
-      - TZ=Asia/Shanghai
-    volumes:
-      - ./syncthing-config:/var/syncthing/config
-      - ./staging/bob:/var/syncthing/staging/bob
-      - /etc/localtime:/etc/localtime:ro
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"

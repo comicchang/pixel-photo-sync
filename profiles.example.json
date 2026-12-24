@@ -14,7 +14,6 @@
       "pin_env": "PIN_ALICE",
       "transport": "adb",
       "device_sync_dir": "/sdcard/DCIM/PixelSync_alice",
-      "syncthing_folder_id": "",
       "google_email": "alice@example.com"
     },
     {
@@ -29,9 +28,8 @@
       "profile_kind": "secondary",
       "profile_label": "",
       "pin_env": "PIN_BOB",
-      "transport": "syncthing",
+      "transport": "adb",
       "device_sync_dir": "/storage/emulated/10/DCIM/PixelSync_bob",
-      "syncthing_folder_id": "pixel-bob",
       "google_email": "bob@example.com"
     }
   ]

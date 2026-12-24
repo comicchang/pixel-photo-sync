@@ -44,29 +44,6 @@ def make_safe_flat_name(rel_path: str, ext_override: str | None = None) -> str:
     return f"{base}{ext}"
 
 
-STIGNORE_REQUIRED_PATTERNS = (".*.tmp", "*.tmp", "*.tmp_sync", "*.part", ".DS_Store", "@eaDir")
-
-STIGNORE_CONTENT = """// Managed by pixel-photo-sync: never sync temporary/in-flight files
-.*.tmp
-*.tmp
-*.tmp_sync
-*.part
-.DS_Store
-@eaDir
-"""
-
-
-def ensure_stignore(staging_dir: Path) -> None:
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    stignore = staging_dir / ".stignore"
-    existing = stignore.read_text(encoding="utf-8", errors="ignore") if stignore.exists() else ""
-    existing_lines = {ln.strip() for ln in existing.splitlines()}
-    if not all(pat in existing_lines for pat in STIGNORE_REQUIRED_PATTERNS):
-        tmp = staging_dir / f".stignore.{os.getpid()}.{time.time_ns()}.tmp"
-        tmp.write_text(STIGNORE_CONTENT, encoding="utf-8")
-        os.replace(tmp, stignore)
-
-
 def _sha256_path(path: Path, offset: int = 0, length: int | None = None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -175,12 +152,12 @@ def stage_item(
     """
     Stage a single item atomically into staging_dir.
     Never modifies anything in source_root (:ro).
-    When defer_publish=True, leaves the finished output at a Syncthing-ignored `.*.tmp` file
+    When defer_publish=True, leaves the finished output at a hidden `.*.tmp` file
     inside staging_dir and returns its path in meta["tmp_path"] so caller can commit DB FIRST
     and then atomically `os.replace(tmp_path, staging_dir / final_name)` (two-phase publish!).
     """
     work_dir.mkdir(parents=True, exist_ok=True)
-    ensure_stignore(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
     if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts:
         raise ValueError(f"Invalid rel_path traversal rejected: {rel_path!r}")
     src_path = (source_root / rel_path).resolve()

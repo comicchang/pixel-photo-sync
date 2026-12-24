@@ -17,12 +17,61 @@ from app.config import AccountProfile, Config
 log = logging.getLogger("adb")
 
 PHOTOS_PKG = "com.google.android.apps.photos"
-SYNCTHING_PKGS = (
-    "com.github.catfriend1.syncthingandroid",
-    "com.nutomic.syncthingandroid",
-)
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 USER_INFO_RE = re.compile(r"UserInfo\{(\d+):([^:]+):([0-9a-fA-F]+)\}(.*)")
+MEDIASTORE_IMAGE_URI = "content://media/external/images/media"
+MEDIASTORE_VIDEO_URI = "content://media/external/video/media"
+SAFE_MEDIASTORE_VAL_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_VIDEO_MIME_BY_EXT = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".m4v": "video/x-m4v",
+    ".3gp": "video/3gpp",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".webm": "video/webm",
+    ".mts": "video/mp2t",
+}
+_IMAGE_MIME_BY_EXT = {
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".dng": "image/x-adobe-dng",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+
+
+def _mediastore_relative_path(sync_dir: str) -> str:
+    m = re.match(r"^(?:/sdcard|/storage/emulated/\d+)/(.+?)/?$", sync_dir.strip())
+    if not m:
+        raise ValueError(f"Cannot derive MediaStore relative_path from sync_dir: {sync_dir!r}")
+    rel = m.group(1).strip("/") + "/"
+    if not SAFE_MEDIASTORE_VAL_RE.fullmatch(rel):
+        raise ValueError(f"Unsafe MediaStore relative_path: {rel!r}")
+    return rel
+
+
+def _mediastore_collection_and_mime(remote_name: str) -> tuple[str, str]:
+    ext = Path(remote_name).suffix.lower()
+    if ext in _VIDEO_MIME_BY_EXT:
+        return MEDIASTORE_VIDEO_URI, _VIDEO_MIME_BY_EXT[ext]
+    if ext in _IMAGE_MIME_BY_EXT:
+        return MEDIASTORE_IMAGE_URI, _IMAGE_MIME_BY_EXT[ext]
+    return MEDIASTORE_IMAGE_URI, "image/jpeg"
+
+
+def _sql_quote_mediastore(val: str) -> str:
+    if not SAFE_MEDIASTORE_VAL_RE.fullmatch(val):
+        raise ValueError(f"Unsafe MediaStore value: {val!r}")
+    return val.replace("'", "''")
 
 
 def sha256_file(path: Path) -> str:
@@ -230,16 +279,12 @@ class AdbController:
             uid = u["id"]
             _, p_out, _ = self._shell(serial, f"pm list packages --user {uid} {PHOTOS_PKG}")
             u["has_google_photos"] = PHOTOS_PKG in p_out
-            st_found = []
-            for pkg in SYNCTHING_PKGS:
-                _, s_out, _ = self._shell(serial, f"pm list packages --user {uid} {pkg}")
-                if pkg in s_out:
-                    st_found.append(pkg)
-            u["syncthing_pkgs"] = st_found
             rc_ls, _, err_ls = self._shell(serial, f"ls -d /storage/emulated/{uid}/DCIM 2>&1")
             u["adb_storage_readable"] = rc_ls == 0
             if rc_ls != 0:
                 u["adb_storage_err"] = err_ls or "permission_denied"
+            ms_rows = self._mediastore_query(serial, uid, MEDIASTORE_IMAGE_URI, "_id=-1", projection="_id")
+            u["adb_mediastore_accessible"] = ms_rows is not None
         return {"current_user_id": cur_uid, "users": users}
 
     def get_device_info(self, serial: str) -> DeviceInfo:
@@ -308,13 +353,91 @@ class AdbController:
         if rc != 0:
             raise RuntimeError(f"mkdir {sync_dir} failed: {err}")
 
-    def list_device_sync_files(self, serial: str, sync_dir: str, create_if_missing: bool = False) -> set[str] | None:
+    def _mediastore_query(
+        self,
+        serial: str,
+        android_user_id: int,
+        collection_uri: str,
+        where: str,
+        projection: str = "_id:_display_name:_size:is_pending",
+    ) -> list[dict[str, str]] | None:
+        """Fail-closed MediaStore ContentProvider query for secondary/work users (unrooted Android 10+)."""
+        cmd = (
+            f"content query --user {android_user_id} --uri {shlex.quote(collection_uri)} "
+            f"--projection {shlex.quote(projection)} --where {shlex.quote(where)}"
+        )
+        rc, out, err = self._shell(serial, cmd, timeout=45)
+        combined = f"{out}\n{err}"
+        error_markers = (
+            "Error",
+            "Exception",
+            "Permission Denial",
+            "Could not find provider",
+            "Unknown authority",
+            "No provider",
+        )
+        if rc != 0 or any(m in combined for m in error_markers):
+            log.error(
+                "MediaStore query failed (uid=%d uri=%s rc=%d): %s",
+                android_user_id,
+                collection_uri,
+                rc,
+                (err or out)[:200],
+            )
+            return None
+        if not out or "No result found" in out:
+            return []
+        rows: list[dict[str, str]] = []
+        for line in out.splitlines():
+            s = line.strip()
+            if not s.startswith("Row:"):
+                continue
+            m = re.match(r"^Row:\s+\d+\s+(.*)$", s)
+            if not m:
+                continue
+            row: dict[str, str] = {}
+            for k, v in re.findall(r"([A-Za-z0-9_]+)=([^,]*)", m.group(1)):
+                row[k] = v.strip()
+            if row:
+                rows.append(row)
+        if not rows:
+            log.error("MediaStore query returned unparseable non-empty output (uid=%d): %s", android_user_id, out[:200])
+            return None
+        return rows
+
+    def _mediastore_list_published_map(
+        self, serial: str, sync_dir: str, android_user_id: int
+    ) -> dict[str, tuple[str, str]] | None:
+        rel_path = _mediastore_relative_path(sync_dir)
+        where = f"relative_path='{_sql_quote_mediastore(rel_path)}' AND is_pending=0"
+        mapping: dict[str, tuple[str, str]] = {}
+        for uri in (MEDIASTORE_IMAGE_URI, MEDIASTORE_VIDEO_URI):
+            rows = self._mediastore_query(serial, android_user_id, uri, where)
+            if rows is None:
+                return None
+            for r in rows:
+                name = r.get("_display_name", "")
+                rid = r.get("_id", "")
+                if name and rid.isdigit():
+                    mapping[name] = (uri, rid)
+        return mapping
+
+    def list_device_sync_files(
+        self,
+        serial: str,
+        sync_dir: str,
+        create_if_missing: bool = False,
+        android_user_id: int = 0,
+    ) -> set[str] | None:
         """
-        Fail-closed directory listing:
-        - Verifies parent storage (e.g. /sdcard/DCIM) is mounted first.
-        - When create_if_missing=False (monitoring phase), returns None if sync_dir itself vanished
-          instead of creating an empty dir and falsely reporting all files as backed_up!
+        Fail-closed directory/MediaStore listing:
+        - User 0: verifies /sdcard parent mounted and lists sync_dir directly.
+        - User != 0 (secondary/work): queries Android 10 MediaStore ContentProvider for published files in relative_path.
         """
+        if android_user_id != 0:
+            mapping = self._mediastore_list_published_map(serial, sync_dir, android_user_id)
+            return None if mapping is None else set(mapping.keys())
+
         self._assert_storage_mounted(serial, sync_dir)
         if create_if_missing:
             self.ensure_sync_dir(serial, sync_dir)
@@ -332,7 +455,134 @@ class AdbController:
             raise RuntimeError(f"list device files in {sync_dir} failed: {err}")
         return {line.strip() for line in out.splitlines() if line.strip()}
 
-    def push_file(self, serial: str, sync_dir: str, local_path: Path, remote_name: str) -> None:
+    def _push_file_mediastore(
+        self,
+        serial: str,
+        sync_dir: str,
+        local_path: Path,
+        remote_name: str,
+        android_user_id: int,
+        replace_existing: bool = False,
+    ) -> None:
+        """
+        Rootless Android 10+ multi-user media delivery via MediaStore ContentProvider:
+        1) Bulk USB `adb push` into `/data/local/tmp/.pixel_sync_xfer_<pid>.tmp` + byte-size verify.
+        2) `content insert --user <uid> ... is_pending=1` into target user's DCIM/PixelSync_<acc>/.
+        3) Binary-clean on-device `content write --user <uid> --uri <uri>/<id> < <tmp>` (zero PTY corruption).
+        4) Atomic publish `content update --user <uid> --uri <uri>/<id> --bind is_pending:i:0`.
+        """
+        rel_path = _mediastore_relative_path(sync_dir)
+        collection_uri, mime_type = _mediastore_collection_and_mime(remote_name)
+        safe_rel = _sql_quote_mediastore(rel_path)
+        safe_name = _sql_quote_mediastore(remote_name)
+        local_size = local_path.stat().st_size
+        local_mtime = int(local_path.stat().st_mtime)
+        tmp_remote = f"/data/local/tmp/.pixel_sync_xfer_{os.getpid()}.tmp"
+
+        # Clean up any leftover pending row from an interrupted prior push
+        where_pending = f"relative_path='{safe_rel}' AND _display_name='{safe_name}' AND is_pending=1"
+        self._shell(
+            serial,
+            f"content delete --user {android_user_id} --uri {shlex.quote(collection_uri)} --where {shlex.quote(where_pending)}",
+            timeout=20,
+        )
+        if replace_existing:
+            where_pub = f"relative_path='{safe_rel}' AND _display_name='{safe_name}' AND is_pending=0"
+            self._shell(
+                serial,
+                f"content delete --user {android_user_id} --uri {shlex.quote(collection_uri)} --where {shlex.quote(where_pub)}",
+                timeout=20,
+            )
+
+        self._shell(serial, f"rm -f {shlex.quote(tmp_remote)}", timeout=15)
+        item_uri = ""
+        try:
+            res = self._run(["push", str(local_path), tmp_remote], timeout=600, serial=serial)
+            if res.returncode != 0:
+                raise RuntimeError(f"adb push {remote_name} to tmp failed: {res.stderr.strip() or res.stdout.strip()}")
+
+            rc_s, out_s, err_s = self._shell(serial, f"stat -c %s {shlex.quote(tmp_remote)}")
+            first_line = out_s.splitlines()[0].strip() if out_s else ""
+            if rc_s != 0 or not first_line.isdigit() or int(first_line) != local_size:
+                raise RuntimeError(
+                    f"Temp size mismatch after push {remote_name}: local={local_size} remote={first_line!r} err={err_s}"
+                )
+
+            insert_cmd = (
+                f"content insert --user {android_user_id} --uri {shlex.quote(collection_uri)} "
+                f"--bind _display_name:s:{shlex.quote(remote_name)} "
+                f"--bind mime_type:s:{shlex.quote(mime_type)} "
+                f"--bind relative_path:s:{shlex.quote(rel_path)} "
+                f"--bind date_modified:l:{local_mtime} "
+                f"--bind is_pending:i:1"
+            )
+            rc_i, out_i, err_i = self._shell(serial, insert_cmd, timeout=30)
+            if rc_i != 0 or "Error" in f"{out_i}\n{err_i}" or "Exception" in f"{out_i}\n{err_i}":
+                raise RuntimeError(f"MediaStore insert failed for {remote_name} (uid={android_user_id}): {err_i or out_i}")
+
+            rows = self._mediastore_query(
+                serial,
+                android_user_id,
+                collection_uri,
+                f"relative_path='{safe_rel}' AND _display_name='{safe_name}' AND is_pending=1",
+                projection="_id",
+            )
+            row_ids = [int(r["_id"]) for r in (rows or []) if r.get("_id", "").isdigit()]
+            if not row_ids:
+                raise RuntimeError(f"MediaStore pending row not found after insert for {remote_name} (uid={android_user_id})")
+            row_id = max(row_ids)
+            item_uri = f"{collection_uri}/{row_id}"
+
+            rc_w, out_w, err_w = self._shell(
+                serial,
+                f"content write --user {android_user_id} --uri {shlex.quote(item_uri)} < {shlex.quote(tmp_remote)}",
+                timeout=300,
+            )
+            if rc_w != 0 or "Error" in f"{out_w}\n{err_w}" or "Exception" in f"{out_w}\n{err_w}":
+                raise RuntimeError(f"MediaStore write failed for {remote_name} ({item_uri}): {err_w or out_w}")
+
+            rc_u, out_u, err_u = self._shell(
+                serial,
+                f"content update --user {android_user_id} --uri {shlex.quote(item_uri)} "
+                f"--bind is_pending:i:0 --bind date_modified:l:{local_mtime}",
+                timeout=30,
+            )
+            if rc_u != 0 or "Error" in f"{out_u}\n{err_u}" or "Exception" in f"{out_u}\n{err_u}":
+                raise RuntimeError(f"MediaStore publish (is_pending=0) failed for {remote_name} ({item_uri}): {err_u or out_u}")
+            item_uri = ""  # Published cleanly; do not delete in except handler
+        except Exception:
+            if item_uri:
+                try:
+                    self._shell(serial, f"content delete --user {android_user_id} --uri {shlex.quote(item_uri)}", timeout=15)
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                self._shell(serial, f"rm -f {shlex.quote(tmp_remote)}", timeout=15)
+            except Exception:
+                pass
+
+    def push_file(
+        self,
+        serial: str,
+        sync_dir: str,
+        local_path: Path,
+        remote_name: str,
+        android_user_id: int = 0,
+        replace_existing: bool = False,
+    ) -> None:
+        if android_user_id != 0:
+            self._push_file_mediastore(
+                serial,
+                sync_dir,
+                local_path,
+                remote_name,
+                android_user_id=android_user_id,
+                replace_existing=replace_existing,
+            )
+            return
+
         self.ensure_sync_dir(serial, sync_dir)
         remote_tmp = f"{sync_dir}/.{remote_name}.tmp_sync"
         remote_final = f"{sync_dir}/{remote_name}"
@@ -371,13 +621,52 @@ class AdbController:
             self._shell(serial, f"rm -f {shlex.quote(remote_tmp)}")
             raise RuntimeError(f"mv {remote_name} into place failed: {err_m}")
 
-    def verify_pushed_hashes(self, serial: str, sync_dir: str, expected_hashes: dict[str, str]) -> list[str] | None:
+    def verify_pushed_hashes(
+        self,
+        serial: str,
+        sync_dir: str,
+        expected_hashes: dict[str, str],
+        android_user_id: int = 0,
+    ) -> list[str] | None:
         """
         Verify SHA-256 of pushed files on device.
-        Fail-closed: returns None if expected_hashes is empty or sha256sum is unavailable/fails.
+        - User 0: batched `sha256sum` on sync_dir.
+        - User != 0: on-device `content read --user <uid> --uri <uri>/<id> | sha256sum` (binary-clean, zero USB readback).
+        Fail-closed: returns None if expected_hashes is empty or verification tool/MediaStore fails.
         """
         if not expected_hashes:
             return None
+        if android_user_id != 0:
+            mapping = self._mediastore_list_published_map(serial, sync_dir, android_user_id)
+            if mapping is None:
+                log.error("MediaStore listing failed during SHA-256 verification (uid=%d); refusing fail-open pass", android_user_id)
+                return None
+            mismatched_ms: list[str] = []
+            for name, exp_sha in expected_hashes.items():
+                entry = mapping.get(name)
+                if entry is None:
+                    mismatched_ms.append(name)
+                    continue
+                uri, rid = entry
+                rc, out, err = self._shell(
+                    serial,
+                    f"content read --user {android_user_id} --uri {shlex.quote(f'{uri}/{rid}')} | sha256sum",
+                    timeout=180,
+                )
+                digest = out.split()[0].lower() if out.split() else ""
+                if rc != 0 or not SHA256_HEX_RE.fullmatch(digest):
+                    log.error(
+                        "MediaStore content read | sha256sum failed for %s (uid=%d rc=%d err=%s); refusing fail-open pass",
+                        name,
+                        android_user_id,
+                        rc,
+                        err[:120],
+                    )
+                    return None
+                if digest != exp_sha.lower():
+                    mismatched_ms.append(name)
+            return mismatched_ms
+
         mismatched: list[str] = []
         names = list(expected_hashes.keys())
         for i in range(0, len(names), 50):
@@ -403,14 +692,15 @@ class AdbController:
 
     def register_media_batch(self, serial: str, sync_dir: str, remote_names: list[str], android_user_id: int = 0) -> None:
         user_flag = f"--user {android_user_id} "
-        for i in range(0, len(remote_names), 20):
-            chunk = remote_names[i : i + 20]
-            # Use ';' instead of '&&' so a single broadcast error never short-circuits remaining files
-            cmds = [
-                f"am broadcast {user_flag}-a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {shlex.quote('file://' + sync_dir + '/' + n)} >/dev/null"
-                for n in chunk
-            ]
-            self._shell(serial, "; ".join(cmds), timeout=120)
+        if android_user_id == 0:
+            for i in range(0, len(remote_names), 20):
+                chunk = remote_names[i : i + 20]
+                # Use ';' instead of '&&' so a single broadcast error never short-circuits remaining files
+                cmds = [
+                    f"am broadcast {user_flag}-a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {shlex.quote('file://' + sync_dir + '/' + n)} >/dev/null"
+                    for n in chunk
+                ]
+                self._shell(serial, "; ".join(cmds), timeout=120)
 
         self._shell(
             serial,
@@ -446,17 +736,6 @@ class AdbController:
             return False
         rc_m, _, _ = self._shell(serial, f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
         return rc_m == 0
-
-    def nudge_syncthing_foreground(self, serial: str, android_user_id: int = 0) -> None:
-        for pkg in SYNCTHING_PKGS:
-            _, out, _ = self._shell(serial, f"pm list packages --user {android_user_id} {pkg}")
-            if pkg in out:
-                self._launch_app(serial, pkg, android_user_id=android_user_id)
-                return
-
-    def stop_syncthing_app(self, serial: str, android_user_id: int = 0) -> None:
-        for pkg in SYNCTHING_PKGS:
-            self._shell(serial, f"am force-stop --user {android_user_id} {pkg} 2>/dev/null || true")
 
     def nudge_photos_foreground(self, serial: str, acc: AccountProfile) -> None:
         self._shell(serial, "settings put system screen_brightness 1 2>/dev/null || true")

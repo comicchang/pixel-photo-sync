@@ -5,7 +5,6 @@ import json
 import logging
 import time
 import urllib.request
-import xml.etree.ElementTree as ET
 from typing import Dict
 
 from app.config import Config
@@ -16,22 +15,6 @@ log = logging.getLogger("notifier")
 def esc(text: object) -> str:
     """HTML-escape dynamic strings (filenames, exceptions) for Telegram parse_mode=HTML."""
     return html.escape(str(text), quote=False)
-
-
-def _read_syncthing_secrets(cfg: Config) -> list[str]:
-    secrets: list[str] = []
-    xml_path = cfg.syncthing_config_xml
-    if xml_path.exists():
-        try:
-            gui = ET.parse(str(xml_path)).getroot().find("gui")
-            if gui is not None:
-                for tag in ("apikey", "password"):
-                    el = gui.find(tag)
-                    if el is not None and el.text and len(el.text.strip()) >= 6:
-                        secrets.append(el.text.strip())
-        except Exception:
-            pass
-    return secrets
 
 
 class TelegramNotifier:
@@ -47,10 +30,6 @@ class TelegramNotifier:
                 for variant in (pin, esc(pin)):
                     if variant in scrubbed:
                         scrubbed = scrubbed.replace(variant, "[REDACTED_PIN]")
-        for secret in _read_syncthing_secrets(self.cfg):
-            for variant in (secret, esc(secret)):
-                if variant in scrubbed:
-                    scrubbed = scrubbed.replace(variant, "[REDACTED_SECRET]")
         return scrubbed
 
     def send(self, text: str, dedup_key: str = "", cooldown_sec: int = 1800) -> bool:

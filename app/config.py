@@ -27,9 +27,8 @@ class AccountProfile:
     profile_kind: str  # primary | secondary | work
     profile_label: str
     pin_env: str
-    transport: str  # adb | syncthing | staging_only
+    transport: str  # adb | staging_only
     device_sync_dir: str
-    syncthing_folder_id: str
     google_email: str = ""
 
     def get_pin(self) -> str:
@@ -57,8 +56,6 @@ class Config:
     adb_server_socket: str
     adb_device_serial: str
     pixel_model_filter: str
-    syncthing_url: str
-    syncthing_config_xml: Path
     scan_interval_sec: int
     loop_interval_sec: int
     min_wait_after_push_sec: int
@@ -104,8 +101,7 @@ class Config:
         seen_staging: set[Path] = set()
         seen_enabled_uids: set[int] = set()
         seen_enabled_device_dirs: set[tuple[int, str]] = set()
-        seen_enabled_st_folders: set[str] = set()
-        valid_transports = {"adb", "syncthing", "staging_only"}
+        valid_transports = {"adb", "staging_only"}
         valid_profile_kinds = {"primary", "secondary", "work"}
 
         for item in raw.get("accounts", []):
@@ -158,7 +154,6 @@ class Config:
                 raise ValueError(
                     f"Account {name!r} uses transport='adb' with uid={android_user_id} and /sdcard path {device_sync_dir!r}; use /storage/emulated/{android_user_id}/... instead"
                 )
-            syncthing_folder_id = str(item.get("syncthing_folder_id", f"pixel-{name}")).strip()
 
             if enabled:
                 if android_user_id in seen_enabled_uids:
@@ -169,12 +164,6 @@ class Config:
                     if dev_key in seen_enabled_device_dirs:
                         raise ValueError(f"Duplicate device_sync_dir {device_sync_dir!r} for uid {android_user_id}")
                     seen_enabled_device_dirs.add(dev_key)
-                if transport == "syncthing":
-                    if not syncthing_folder_id:
-                        raise ValueError(f"Empty syncthing_folder_id for syncthing account {name!r}")
-                    if syncthing_folder_id in seen_enabled_st_folders:
-                        raise ValueError(f"Duplicate syncthing_folder_id {syncthing_folder_id!r} across enabled accounts")
-                    seen_enabled_st_folders.add(syncthing_folder_id)
 
             accounts.append(
                 AccountProfile(
@@ -189,7 +178,6 @@ class Config:
                     pin_env=str(item.get("pin_env", "")).strip(),
                     transport=transport,
                     device_sync_dir=device_sync_dir,
-                    syncthing_folder_id=syncthing_folder_id,
                     google_email=str(item.get("google_email", "")).strip(),
                 )
             )
@@ -214,8 +202,6 @@ class Config:
             adb_server_socket=os.getenv("ADB_SERVER_SOCKET", "").strip(),
             adb_device_serial=os.getenv("ADB_DEVICE_SERIAL", "").strip(),
             pixel_model_filter=os.getenv("PIXEL_MODEL_FILTER", "pixel|sailfish|marlin").strip(),
-            syncthing_url=os.getenv("SYNCTHING_URL", "https://127.0.0.1:8385").rstrip("/"),
-            syncthing_config_xml=Path(os.getenv("SYNCTHING_CONFIG_XML", "/syncthing-config/config.xml")),
             scan_interval_sec=int(os.getenv("SCAN_INTERVAL_SEC", "300")),
             loop_interval_sec=int(os.getenv("LOOP_INTERVAL_SEC", "30")),
             min_wait_after_push_sec=int(os.getenv("MIN_WAIT_AFTER_PUSH_SEC", "90")),

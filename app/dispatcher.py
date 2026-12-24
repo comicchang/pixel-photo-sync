@@ -13,9 +13,8 @@ from app.adb_ctrl import AdbController, DeviceInfo, sha256_file
 from app.config import AccountProfile, Config
 from app.db import BatchNotActiveError, ProgressDB
 from app.muxer_wrap import stage_item
-from app.notifier import TelegramNotifier, _read_syncthing_secrets, esc
+from app.notifier import TelegramNotifier, esc
 from app.scanner import SKIP_DIRS, SKIP_FILES, scan_all_accounts
-from app.syncthing_client import SyncthingClient
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,11 +24,11 @@ logging.basicConfig(
 )
 log = logging.getLogger("dispatcher")
 
-SYNC_META_IGNORE = {".stfolder", ".stversions", ".sync", ".DS_Store"}
-FREEUP_AUTH_WINDOW_SEC = 300.0  # Bounded window after confirmed freed_ok to accept reverse-synced deletions
+SYNC_META_IGNORE = {".DS_Store"}
+FREEUP_AUTH_WINDOW_SEC = 300.0  # Bounded window after confirmed freed_ok to accept local deletions
 FREEUP_SETTLE_TIMEOUT_SEC = max(
-    30.0,
-    min(FREEUP_AUTH_WINDOW_SEC, float(os.getenv("FREEUP_SETTLE_TIMEOUT_SEC", "180"))),
+    15.0,
+    min(FREEUP_AUTH_WINDOW_SEC, float(os.getenv("FREEUP_SETTLE_TIMEOUT_SEC", "60"))),
 )
 
 
@@ -88,14 +87,11 @@ def _scrub_pin_text(text: str, cfg: Config) -> str:
         pin = acc.get_pin() or ""
         if len(pin) >= 4 and pin in out:
             out = out.replace(pin, "[REDACTED_PIN]")
-    for secret in _read_syncthing_secrets(cfg):
-        if secret in out:
-            out = out.replace(secret, "[REDACTED_SECRET]")
     return out
 
 
 class _PinScrubFilter(logging.Filter):
-    """Defense-in-depth: scrub configured PIN values & Syncthing secrets from messages AND exception tracebacks."""
+    """Defense-in-depth: scrub configured PIN values from messages AND exception tracebacks."""
 
     def __init__(self, cfg: Config) -> None:
         super().__init__()
@@ -145,7 +141,6 @@ class Dispatcher:
         self.db = ProgressDB(cfg.db_path)
         self.notifier = TelegramNotifier(cfg)
         self.adb = AdbController(cfg)
-        self.syncthing = SyncthingClient(cfg)
         self.running = True
         self._last_scan = 0.0
         self._last_tx_sample_ts = 0.0
@@ -155,14 +150,13 @@ class Dispatcher:
         self._pin_fail_streak: dict[str, int] = {}
         self._residual_freeup_ts: dict[str, float] = {}
         self._push_fail_streak: dict[str, int] = {}
-        self._st_api_fail_streak: dict[str, int] = {}
 
     def stop(self, *_args: object) -> None:
         log.info("Received stop signal, shutting down cleanly...")
         self.running = False
 
     def _cleanup_hidden_staging_tmps(self, staging_dir: Path) -> None:
-        """Remove Syncthing-ignored `.*.tmp` files left behind if killed before two-phase os.replace."""
+        """Remove hidden `.*.tmp` files left behind if killed before two-phase os.replace."""
         if not staging_dir.is_dir():
             return
         for p in staging_dir.iterdir():
@@ -295,8 +289,8 @@ class Dispatcher:
                 out_name = ""
                 tmp_path_str = ""
                 try:
-                    # Two-phase publish: stage into Syncthing-ignored hidden `.*.tmp`, commit DB FIRST,
-                    # then atomically os.replace into final visible filename (eliminates crash-orphan parity deadlock!).
+                    # Two-phase publish: stage into hidden `.*.tmp`, commit DB FIRST,
+                    # then atomically os.replace into final visible filename (eliminates crash-orphan deadlock!).
                     out_name, out_size, stage_meta = stage_item(
                         et=et,
                         source_root=acc.source_root,
@@ -477,8 +471,6 @@ class Dispatcher:
         if now - last_ts >= 1800:
             self._residual_freeup_ts[acc.name] = now
             log.info("[%s] Residual %d file(s) in %s; triggering rate-limited native Free up space.", acc.name, count, where)
-            if acc.transport == "syncthing":
-                self.adb.nudge_syncthing_foreground(serial, acc.android_user_id)
             res = self.adb.trigger_native_free_up_space(serial, acc)
             if "pin_missing" in res["outcome"] or "pin_rejected" in res["outcome"] or "account_mismatch" in res["outcome"]:
                 self._handle_profile_error(acc, res["outcome"])
@@ -549,8 +541,7 @@ class Dispatcher:
                         self.db.abandon_batch(active["batch_id"], reason="account_paused_empty_batch")
                         self.db.set_kv("last_served_account", acc.name)
                     return
-                # If the paused account's batch is NOT yet on device, release the global slot ONLY when safe:
-                # NEVER delete host staging files of a live Syncthing folder (would propagate DELETE to phone!).
+                # If the paused account's batch is NOT yet on device, safely release the global slot
                 if not on_dev_left and active["status"] in ("staged", "pushing", "stuck"):
                     if acc.transport == "adb":
                         staged_rows = self.db.get_batch_items(active["batch_id"], statuses=("staged",))
@@ -563,14 +554,9 @@ class Dispatcher:
                         if st_files is not None and not st_files:
                             self.db.abandon_batch(active["batch_id"], reason="account_paused_empty_staging")
                             self.db.set_kv("last_served_account", acc.name)
-                            log.warning("[%s] Syncthing account paused with empty staging; released batch %s.", acc.name, active["batch_id"])
+                            log.warning("[%s] Staging-only account paused with empty staging; released batch %s.", acc.name, active["batch_id"])
                         else:
-                            log.warning("[%s] Syncthing account paused with active/unreadable staging; leaving files intact (refusing reverse delete).", acc.name)
-                            self.notifier.send(
-                                f"⏸️ <b>Pixel Photo Sync [{esc(acc.name)}] 暂停账号占用全局槽位</b>：账号已暂停但中转目录仍有 Syncthing 活跃文件（严禁反向删除），兄弟账号暂被阻塞，恢复或清理后继续。",
-                                dedup_key=f"paused_slot_blocked_{acc.name}",
-                                cooldown_sec=3600,
-                            )
+                            log.warning("[%s] Staging-only account paused with active/unreadable staging; leaving files intact.", acc.name)
                 else:
                     log.info("[%s] Active on_device batch %s paused.", acc.name, active["batch_id"])
                     self.notifier.send(
@@ -584,8 +570,6 @@ class Dispatcher:
             elif active["status"] in ("staged", "pushing"):
                 if acc.transport == "adb":
                     self._push_batch_via_adb(serial, acc, active)
-                elif acc.transport == "syncthing":
-                    self._deliver_batch_via_syncthing(serial, acc, active)
             elif active["status"] == "stuck":
                 # Route stuck batches by ACTUAL item state: NEVER route staged-only push-stuck batches
                 # to _monitor_on_device_batch (which would see 0 on_device items and falsely complete!).
@@ -597,8 +581,6 @@ class Dispatcher:
                         log.info("[%s] Retrying push-stuck batch %s (%d staged items)...", acc.name, active["batch_id"], len(staged_left))
                         if acc.transport == "adb":
                             self._push_batch_via_adb(serial, acc, active)
-                        elif acc.transport == "syncthing":
-                            self._deliver_batch_via_syncthing(serial, acc, active)
                 elif on_dev_left:
                     self._monitor_on_device_batch(serial, info, acc, active)
                 else:
@@ -625,39 +607,6 @@ class Dispatcher:
             self.prepare_batch(next_acc, self.cfg.batch_max_bytes, self.cfg.batch_max_files, self.cfg.test_limit)
             return
 
-        # Pre-check Syncthing configuration BEFORE waking/switching Android profile to prevent screen ping-pong!
-        if next_acc.transport == "syncthing":
-            st_pre = self.syncthing.get_folder_completion(next_acc.syncthing_folder_id)
-            if not st_pre["api_ok"]:
-                fails = self._st_api_fail_streak.get(next_acc.name, 0) + 1
-                self._st_api_fail_streak[next_acc.name] = fails
-                log.warning("[%s] Syncthing REST API unreachable during pre-check (streak=%d); rotating.", next_acc.name, fails)
-                if fails >= 10:
-                    self.notifier.send(
-                        f"🚨 <b>Pixel Photo Sync [{esc(next_acc.name)}] Syncthing API 连续不可达</b>（已连续 {fails} 次），请检查 <code>pixel-syncthing</code> 容器与 API Key。",
-                        dedup_key=f"syncthing_api_down_{next_acc.name}",
-                        cooldown_sec=3600,
-                    )
-                self.db.set_kv("last_served_account", next_acc.name)
-                return
-            self._st_api_fail_streak[next_acc.name] = 0
-            if not st_pre["configured"] or not st_pre.get("has_peers", False):
-                log.warning(
-                    "[%s] Syncthing folder %r not configured/paired yet (configured=%s, has_peers=%s); rotating without waking profile.",
-                    next_acc.name,
-                    next_acc.syncthing_folder_id,
-                    st_pre["configured"],
-                    st_pre.get("has_peers", False),
-                )
-                self.notifier.send(
-                    f"🔄 <b>Pixel Photo Sync [{esc(next_acc.name)}] 待配对 Syncthing</b>\n"
-                    f"副 Profile <code>{esc(next_acc.name)}</code> 尚未在 Syncthing WebUI (<code>https://192.0.2.10:8385</code>) 完成共享目录 <code>{esc(next_acc.syncthing_folder_id)}</code> 与手机设备配对，已暂时跳过优先轮转其他账号。",
-                    dedup_key=f"syncthing_unconfigured_{next_acc.name}",
-                    cooldown_sec=3600,
-                )
-                self.db.set_kv("last_served_account", next_acc.name)
-                return
-
         ok_prof, prof_reason = self.adb.ensure_profile_active(serial, next_acc)
         if not ok_prof:
             log.warning("[%s] Cannot activate profile: %s", next_acc.name, prof_reason)
@@ -667,7 +616,12 @@ class Dispatcher:
         self._pin_fail_streak[next_acc.name] = 0
 
         if next_acc.transport == "adb":
-            dev_files = self.adb.list_device_sync_files(serial, next_acc.device_sync_dir, create_if_missing=True)
+            dev_files = self.adb.list_device_sync_files(
+                serial,
+                next_acc.device_sync_dir,
+                create_if_missing=True,
+                android_user_id=next_acc.android_user_id,
+            )
             if dev_files is None:
                 log.error("[%s] Device sync dir %s unreadable before prepare; failing closed.", next_acc.name, next_acc.device_sync_dir)
                 self.db.set_kv("last_served_account", next_acc.name)
@@ -683,23 +637,6 @@ class Dispatcher:
                 return
             if orphan:
                 _remove_staging_files(next_acc.staging_dir, list(orphan))
-        elif next_acc.transport == "syncthing":
-            next_acc.staging_dir.mkdir(parents=True, exist_ok=True)
-            staging_left = _staging_media_files_strict(next_acc.staging_dir)
-            if staging_left is None:
-                log.error("[%s] Syncthing staging dir %s unreadable before prepare; failing closed.", next_acc.name, next_acc.staging_dir)
-                self.db.set_kv("last_served_account", next_acc.name)
-                return
-            if staging_left:
-                conflicts = [n for n in staging_left if ".sync-conflict-" in n]
-                if conflicts:
-                    self.notifier.send(
-                        f"⚠️ <b>Pixel Photo Sync [{esc(next_acc.name)}] Syncthing 冲突文件</b>：staging 目录存在冲突文件（如 <code>{esc(conflicts[0])}</code>），请人工核查清理。",
-                        dedup_key=f"sync_conflict_{next_acc.name}",
-                        cooldown_sec=3600,
-                    )
-                self._handle_residual_gate(serial, next_acc, len(staging_left), str(next_acc.staging_dir))
-                return
 
         if info.free_mb < 0:
             log.warning("[%s] Pixel 1 free space unreadable (free_mb=%d); failing closed and refusing new batch.", next_acc.name, info.free_mb)
@@ -739,11 +676,8 @@ class Dispatcher:
             self.db.set_kv("last_served_account", next_acc.name)
             return
         new_batch = self.db.get_active_batch()
-        if new_batch is not None:
-            if next_acc.transport == "adb":
-                self._push_batch_via_adb(serial, next_acc, new_batch)
-            elif next_acc.transport == "syncthing":
-                self._deliver_batch_via_syncthing(serial, next_acc, new_batch)
+        if new_batch is not None and next_acc.transport == "adb":
+            self._push_batch_via_adb(serial, next_acc, new_batch)
 
     def _step_staging_only_all(self, active: object | None) -> None:
         if active is not None:
@@ -785,7 +719,12 @@ class Dispatcher:
 
         self.db.update_batch(batch_id, status="pushing")
         items = self.db.get_batch_items(batch_id, statuses=("staged",))
-        existing_on_device = self.adb.list_device_sync_files(serial, acc.device_sync_dir, create_if_missing=True)
+        existing_on_device = self.adb.list_device_sync_files(
+            serial,
+            acc.device_sync_dir,
+            create_if_missing=True,
+            android_user_id=acc.android_user_id,
+        )
         if existing_on_device is None:
             log.error("[%s] Device sync directory %s unreadable before push; failing closed.", acc.name, acc.device_sync_dir)
             return
@@ -804,7 +743,13 @@ class Dispatcher:
                 continue
             if out_name not in existing_on_device:
                 try:
-                    self.adb.push_file(serial, acc.device_sync_dir, local_file, out_name)
+                    self.adb.push_file(
+                        serial,
+                        acc.device_sync_dir,
+                        local_file,
+                        out_name,
+                        android_user_id=acc.android_user_id,
+                    )
                 except Exception as exc:
                     fails = self._push_fail_streak.get(batch_id, 0) + 1
                     self._push_fail_streak[batch_id] = fails
@@ -831,7 +776,12 @@ class Dispatcher:
             )
             return
 
-        mismatched = self.adb.verify_pushed_hashes(serial, acc.device_sync_dir, expected_hashes)
+        mismatched = self.adb.verify_pushed_hashes(
+            serial,
+            acc.device_sync_dir,
+            expected_hashes,
+            android_user_id=acc.android_user_id,
+        )
         if mismatched is None:
             fails = self._push_fail_streak.get(batch_id, 0) + 1
             self._push_fail_streak[batch_id] = fails
@@ -852,8 +802,20 @@ class Dispatcher:
             for name in mismatched:
                 local_file = acc.staging_dir / name
                 if local_file.exists():
-                    self.adb.push_file(serial, acc.device_sync_dir, local_file, name)
-            retry_res = self.adb.verify_pushed_hashes(serial, acc.device_sync_dir, {n: expected_hashes[n] for n in mismatched})
+                    self.adb.push_file(
+                        serial,
+                        acc.device_sync_dir,
+                        local_file,
+                        name,
+                        android_user_id=acc.android_user_id,
+                        replace_existing=True,
+                    )
+            retry_res = self.adb.verify_pushed_hashes(
+                serial,
+                acc.device_sync_dir,
+                {n: expected_hashes[n] for n in mismatched},
+                android_user_id=acc.android_user_id,
+            )
             if retry_res is None or len(retry_res) > 0:
                 fails = self._push_fail_streak.get(batch_id, 0) + 1
                 self._push_fail_streak[batch_id] = fails
@@ -874,107 +836,8 @@ class Dispatcher:
         self.adb.register_media_batch(serial, acc.device_sync_dir, pushed_names, android_user_id=acc.android_user_id)
         self.adb.nudge_photos_foreground(serial, acc)
 
-        self._mark_batch_on_device(serial, acc, batch_row, pushed_names, "USB-ADB + SHA-256")
-
-    def _deliver_batch_via_syncthing(self, serial: str, acc: AccountProfile, batch_row: object) -> None:
-        batch_id = batch_row["batch_id"]
-        ok_prof, prof_reason = self.adb.ensure_profile_active(serial, acc)
-        if not ok_prof:
-            self._handle_profile_error(acc, prof_reason)
-            return
-        self._pin_fail_streak[acc.name] = 0
-
-        items = self.db.get_batch_items(batch_id, statuses=("staged",))
-        if not items:
-            log.error("[%s] Syncthing batch %s has 0 staged items; abandoning empty batch.", acc.name, batch_id)
-            self.db.abandon_batch(batch_id, reason="syncthing_empty_batch")
-            return
-
-        staging_now = _staging_media_files_strict(acc.staging_dir)
-        if staging_now is None:
-            log.error("[%s] Staging dir %s unreadable before Syncthing delivery; failing closed.", acc.name, acc.staging_dir)
-            return
-
-        present_items = []
-        for r in items:
-            out_name = r["output_name"]
-            if out_name and out_name in staging_now:
-                present_items.append(r)
-            else:
-                self.db.mark_item_failed(r["id"], f"Staged file missing before Syncthing delivery: {out_name}", batch_id=batch_id)
-        if not present_items:
-            log.error("[%s] Syncthing batch %s has 0 staged files on disk; abandoning batch.", acc.name, batch_id)
-            self.db.abandon_batch(batch_id, reason="syncthing_no_staged_files_on_disk")
-            self.notifier.send(
-                f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] Syncthing 投递前中转文件丢失</b>：批次 <code>{esc(batch_id)}</code> 无可用文件，已安全中止该批次。",
-                dedup_key=f"syncthing_empty_{batch_id}",
-                cooldown_sec=3600,
-            )
-            return
-
-        out_names = [r["output_name"] for r in present_items if r["output_name"]]
-        expected_count = len(out_names)
-        self.db.update_batch(batch_id, status="pushing", note="waiting_syncthing_delivery")
-        scan_ok = self.syncthing.trigger_scan(acc.syncthing_folder_id)
-        self.adb.nudge_syncthing_foreground(serial, android_user_id=acc.android_user_id)
-
-        st = self.syncthing.get_folder_completion(
-            acc.syncthing_folder_id,
-            expected_files=expected_count,
-            expected_filenames=out_names,
-        )
-        if not st["api_ok"] or not scan_ok:
-            fails = self._st_api_fail_streak.get(acc.name, 0) + 1
-            self._st_api_fail_streak[acc.name] = fails
-            log.warning("[%s] Syncthing REST API/scan transient error for batch %s (api_ok=%s scan_ok=%s streak=%d); retrying without mutating staging.", acc.name, batch_id, st["api_ok"], scan_ok, fails)
-            if fails >= 10:
-                self.notifier.send(
-                    f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] Syncthing API 连续不可达</b>（传输中连续 {fails} 次），请检查 <code>pixel-syncthing</code> 容器与 API Key。",
-                    dedup_key=f"syncthing_api_down_{acc.name}",
-                    cooldown_sec=3600,
-                )
-            return
-        self._st_api_fail_streak[acc.name] = 0
-        if not st["configured"]:
-            # NEVER delete host staging files for a syncthing transport (prevents accidental reverse DELETE!).
-            log.warning("[%s] Syncthing folder %r absent in config mid-delivery; leaving staging files intact and alerting.", acc.name, acc.syncthing_folder_id)
-            st_chk = _staging_media_files_strict(acc.staging_dir)
-            if st_chk is not None and not st_chk:
-                self.db.abandon_batch(batch_id, reason="syncthing_folder_unconfigured_empty")
-                self.db.set_kv("last_served_account", acc.name)
-            else:
-                self.db.update_batch(batch_id, status="stuck", note="syncthing_folder_unconfigured_files_present")
-            self.notifier.send(
-                f"🔄 <b>Pixel Photo Sync [{esc(acc.name)}] Syncthing 目录未配置</b>\n"
-                f"副 Profile <code>{esc(acc.name)}</code> 共享目录 <code>{esc(acc.syncthing_folder_id)}</code> 在 Syncthing WebUI 中缺失，已保留 staging 原样（严禁反向删文件），请核查配置。",
-                dedup_key=f"syncthing_unconfigured_{acc.name}",
-                cooldown_sec=3600,
-            )
-            return
-
-        log.info(
-            "[%s] Syncthing delivery (folder=%s): connected=%s local_indexed=%s files_verified=%s(%d/%d) completion=%.1f%% need=%d delivered=%s",
-            acc.name,
-            acc.syncthing_folder_id,
-            st["connected"],
-            st["local_indexed"],
-            st["files_verified"],
-            st["local_files"],
-            expected_count,
-            st["completion"],
-            st["need_items"],
-            st["delivered"],
-        )
-        if st["delivered"] and st["files_verified"]:
-            self.adb.nudge_photos_foreground(serial, acc)
-            self._mark_batch_on_device(serial, acc, batch_row, out_names, "Syncthing 100%")
-        elif time.time() - float(batch_row["created_at"] or 0.0) >= 1800:
-            self.notifier.send(
-                f"⏳ <b>Pixel Photo Sync [{esc(acc.name)}] Syncthing 传输滞留</b>\n"
-                f"批次 <code>{esc(batch_id)}</code> 等待 Syncthing 送达已超过 30 分钟（connected={st['connected']}, files_verified={st['files_verified']}, completion={st['completion']:.1f}%, need={st['need_items']}），请检查手机端 Syncthing-Fork 运行状态。",
-                dedup_key=f"syncthing_stalled_{batch_id}",
-                cooldown_sec=3600,
-            )
+        via_label = "USB-ADB + SHA-256" if acc.android_user_id == 0 else f"USB-ADB MediaStore (user {acc.android_user_id}) + SHA-256"
+        self._mark_batch_on_device(serial, acc, batch_row, pushed_names, via_label)
 
     def _mark_batch_on_device(self, serial: str, acc: AccountProfile, batch_row: object, output_names: list[str], via: str) -> None:
         batch_id = batch_row["batch_id"]
@@ -1003,7 +866,12 @@ class Dispatcher:
 
     def _get_remaining_output_names(self, serial: str, acc: AccountProfile) -> set[str] | None:
         if acc.transport == "adb":
-            return self.adb.list_device_sync_files(serial, acc.device_sync_dir, create_if_missing=False)
+            return self.adb.list_device_sync_files(
+                serial,
+                acc.device_sync_dir,
+                create_if_missing=False,
+                android_user_id=acc.android_user_id,
+            )
         return _staging_media_files_strict(acc.staging_dir)
 
     def _finalize_batch(self, acc: AccountProfile, batch_id: str, note: str, serial: str | None = None) -> None:
@@ -1035,11 +903,6 @@ class Dispatcher:
             note=f"{note}(backed_up={backed_up_count})",
         )
         self.db.set_kv("last_served_account", acc.name)
-        if serial and acc.transport == "syncthing":
-            try:
-                self.adb.stop_syncthing_app(serial, android_user_id=acc.android_user_id)
-            except Exception as exc:
-                log.warning("[%s] stop_syncthing_app failed after batch finalize (non-fatal): %s", acc.name, exc)
         log.info("[%s] Batch %s finalized (%s, backed_up=%d, failed=%d)! Next tick will rotate accounts.", acc.name, batch_id, note, backed_up_count, failed_in_batch)
         if failed_in_batch > 0:
             self.notifier.send(
@@ -1124,7 +987,7 @@ class Dispatcher:
             self.db.update_batch(batch_id, status="stuck", freeup_executed_at=None, note=f"vanished_outside_freeup_window({len(vanished_files)})")
             self.notifier.send(
                 f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 异常清空拦截</b>\n"
-                f"批次 <code>{esc(batch_id)}</code>（{esc(acc.transport)}）在非释放空间窗口内发生 <b>{len(vanished_files)}</b> 个文件消失（疑似 Syncthing 反向清空或手机端误删）。程序已拦截，未标记为已备份；若确认已手动释放，可执行 <code>pixel-sync abandon-batch --batch-id {esc(batch_id)}</code>。",
+                f"批次 <code>{esc(batch_id)}</code>（{esc(acc.transport)}）在非释放空间窗口内发生 <b>{len(vanished_files)}</b> 个文件消失（疑似手机端手动误删）。程序已拦截，未标记为已备份；若确认已手动释放，可执行 <code>pixel-sync abandon-batch --batch-id {esc(batch_id)}</code>。",
                 dedup_key=f"wipe_guard_{batch_id}",
                 cooldown_sec=3600,
             )
@@ -1208,22 +1071,16 @@ class Dispatcher:
             return
 
         # Strictly require confirmed UI completion (`freed_ok`, NEVER `freed_timeout`) to authorize vanished files!
-        # Settle reverse-synced/local deletes INSIDE a deadline-bounded poll (absorbing 40-180s Android Syncthing-Fork
-        # propagation delays so next tick never hits vanished_outside_freeup_window), then clear `freeup_executed_at=None`!
+        # Settle local/MediaStore deletes INSIDE a deadline-bounded poll, then clear `freeup_executed_at=None`!
         freeup_confirmed = res["outcome"] == "freed_ok"
         post_now = time.time()
         total_cleared_now = 0
         post_list_unavailable = False
         if freeup_confirmed:
             self.db.update_batch(batch_id, freeup_executed_at=post_now)
-            settle_timeout = FREEUP_SETTLE_TIMEOUT_SEC if acc.transport == "syncthing" else 30.0
-            poll_step = 10.0 if acc.transport == "syncthing" else 3.0
+            settle_timeout = FREEUP_SETTLE_TIMEOUT_SEC
+            poll_step = 3.0
             settle_deadline = time.monotonic() + settle_timeout
-            last_nudge = 0.0
-            adb_stable_checks = 0
-            if acc.transport == "syncthing":
-                self.adb.nudge_syncthing_foreground(serial, acc.android_user_id)
-                last_nudge = time.monotonic()
 
             while self.running:
                 sleep_sec = min(poll_step, max(0.0, settle_deadline - time.monotonic()))
@@ -1233,11 +1090,6 @@ class Dispatcher:
                         time.sleep(min(1.0, max(0.0, end_s - time.monotonic())))
                 if not self.running:
                     break
-                if acc.transport == "syncthing":
-                    if time.monotonic() - last_nudge >= 45.0:
-                        self.adb.nudge_syncthing_foreground(serial, acc.android_user_id)
-                        last_nudge = time.monotonic()
-                    self.syncthing.trigger_scan(acc.syncthing_folder_id)
 
                 cur_check = self._get_remaining_output_names(serial, acc)
                 if cur_check is None:
@@ -1253,10 +1105,7 @@ class Dispatcher:
                     if acc.transport == "adb":
                         _remove_staging_files(acc.staging_dir, cleared_step)
                     total_cleared_now += len(cleared_step)
-                    adb_stable_checks = 0
                     log.info("[%s] Post-freeup settle: %d file(s) cleared by Google Photos!", acc.name, len(cleared_step))
-                else:
-                    adb_stable_checks += 1
 
                 if not self.db.get_batch_items(batch_id, statuses=("on_device",)):
                     break

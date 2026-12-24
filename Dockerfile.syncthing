@@ -1,7 +1,0 @@
-FROM python:3.12-slim-trixie
-ENV DEBIAN_FRONTEND=noninteractive TZ=Asia/Shanghai
-RUN sed -i "s|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g" /etc/apt/sources.list.d/debian.sources \
-    && apt-get update && apt-get install -y --no-install-recommends syncthing ca-certificates tzdata \
-    && rm -rf /var/lib/apt/lists/*
-# Use port 8385 (and data port 22001 in config.xml) to avoid colliding with native DSM Syncthing on :8384/:22000
-ENTRYPOINT ["/usr/bin/syncthing", "serve", "--no-browser", "--no-restart", "--home=/var/syncthing/config", "--gui-address=0.0.0.0:8385"]

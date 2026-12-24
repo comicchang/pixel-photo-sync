@@ -13,7 +13,6 @@ from app.config import Config
 from app.db import ProgressDB
 from app.muxer_wrap import stage_item
 from app.scanner import scan_account, scan_all_accounts
-from app.syncthing_client import SyncthingClient
 
 
 def _fmt_size(n: int) -> str:
@@ -29,7 +28,6 @@ def cmd_status(cfg: Config, db: ProgressDB) -> None:
     print(f"Test limit     : {cfg.test_limit} (per account)")
     print(f"Last rotated   : {db.get_kv('last_served_account', '(none)')}")
 
-    st_client = SyncthingClient(cfg)
     for acc in cfg.accounts:
         s = db.get_account_summary(acc.name)
         pin_set = "YES" if acc.get_pin() else "NO"
@@ -60,15 +58,6 @@ def cmd_status(cfg: Config, db: ProgressDB) -> None:
                 except OSError:
                     continue
         print(f"  Staging      : {staged_count} file(s), {_fmt_size(staged_bytes)}")
-        if acc.transport == "syncthing":
-            try:
-                comp = st_client.get_folder_completion(acc.syncthing_folder_id)
-                print(
-                    f"  Syncthing    : folder={acc.syncthing_folder_id} configured={comp['configured']} "
-                    f"connected={comp['connected']} local_indexed={comp['local_indexed']} completion={comp['completion']:.1f}% need={comp['need_items']}"
-                )
-            except Exception as exc:
-                print(f"  Syncthing    : unreachable ({type(exc).__name__})")
 
     active = db.get_active_batch()
     print("\n--- Active Batch ---")
@@ -163,7 +152,7 @@ def cmd_test_mux(cfg: Config, db: ProgressDB, account_name: str, limit: int, out
 def main() -> None:
     parser = argparse.ArgumentParser(prog="pixel-sync", description="Manage multi-account Pixel 1 Photo Backup pipeline")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status", help="Show per-account progress, staging, Syncthing and Pixel 1 ADB status")
+    sub.add_parser("status", help="Show per-account progress, staging and Pixel 1 USB-ADB status")
     sub.add_parser("inspect-profiles", help="Inspect Android users / Work Profiles & storage permissions on connected Pixel 1")
 
     p_scan = sub.add_parser("scan", help="Scan sources immediately")

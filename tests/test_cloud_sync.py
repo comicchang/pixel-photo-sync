@@ -20,8 +20,7 @@ from app.cloud_sync import extract_canonical_stem, import_cloud_inventory, plan_
 from app.config import AccountProfile, Config
 from app.db import ProgressDB
 from app.dispatcher import Dispatcher
-from app.muxer_wrap import ensure_stignore, make_safe_flat_name
-from app.syncthing_client import SyncthingClient
+from app.muxer_wrap import make_safe_flat_name
 
 
 def _make_test_config(root: Path, accounts: tuple[AccountProfile, ...]) -> Config:
@@ -43,8 +42,6 @@ def _make_test_config(root: Path, accounts: tuple[AccountProfile, ...]) -> Confi
         adb_server_socket="tcp:127.0.0.1:15037",
         adb_device_serial="",
         pixel_model_filter="pixel|sailfish|marlin",
-        syncthing_url="http://127.0.0.1:8384",
-        syncthing_config_xml=root / "syncthing" / "config.xml",
         scan_interval_sec=300,
         loop_interval_sec=30,
         min_wait_after_push_sec=90,
@@ -77,8 +74,7 @@ def _make_account(
         profile_label="Owner" if uid == 0 else name,
         pin_env="",
         transport=transport,
-        device_sync_dir=f"/sdcard/DCIM/PixelSync_{name}",
-        syncthing_folder_id=f"pixel-{name}",
+        device_sync_dir=f"/sdcard/DCIM/PixelSync_{name}" if uid == 0 else f"/storage/emulated/{uid}/DCIM/PixelSync_{name}",
         google_email=google_email,
     )
 
@@ -140,7 +136,7 @@ class TestRedTeamRegressions(unittest.TestCase):
     def test_p0_3_launch_app_uses_resolved_component_for_secondary_user(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = _make_test_config(root, (_make_account(root, "bob", uid=10, transport="syncthing"),))
+            cfg = _make_test_config(root, (_make_account(root, "bob", uid=10, transport="adb"),))
             adb = AdbController(cfg)
             calls: list[str] = []
 
@@ -158,10 +154,10 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertTrue(any("resolve-activity --brief --user 10" in c for c in calls))
             self.assertTrue(any("am start --user 10 -n com.google.android.apps.photos/.home.HomeActivity" in c for c in calls))
 
-    def test_p0_2_syncthing_premature_empty_staging_fails_closed(self) -> None:
+    def test_p0_2_secondary_user_premature_empty_mediastore_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             acc.staging_dir.mkdir(parents=True, exist_ok=True)
             cfg = _make_test_config(root, (acc,))
             disp = Dispatcher(cfg)
@@ -176,9 +172,10 @@ class TestRedTeamRegressions(unittest.TestCase):
             from app.adb_ctrl import DeviceInfo
             info = DeviceInfo(serial="S1", state="device", current_user_id=10, wifi_connected=True)
             batch = disp.db.get_active_batch()
-            disp._monitor_on_device_batch("S1", info, acc, batch)
+            with patch.object(disp.adb, "list_device_sync_files", return_value=set()):
+                disp._monitor_on_device_batch("S1", info, acc, batch)
 
-            # Must NOT mark backed_up when staging emptied before any Free up space ever ran!
+            # Must NOT mark backed_up when MediaStore emptied before any Free up space ever ran!
             st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
             st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B1'").fetchone()["status"]
             self.assertEqual(st_item, "on_device")
@@ -283,10 +280,10 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertNotIn("nodim_2", plan["trash_media_keys"])
             self.assertEqual(plan["summary"]["manual_review_only"], 2)
 
-    def test_r2_syncthing_late_wipe_beyond_120s_fails_closed(self) -> None:
+    def test_r2_late_wipe_beyond_120s_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             acc.staging_dir.mkdir(parents=True, exist_ok=True)
             cfg = _make_test_config(root, (acc,))
             disp = Dispatcher(cfg)
@@ -301,7 +298,8 @@ class TestRedTeamRegressions(unittest.TestCase):
 
             info = DeviceInfo(serial="S1", state="device", current_user_id=10, wifi_connected=True)
             batch = disp.db.get_active_batch()
-            disp._monitor_on_device_batch("S1", info, acc, batch)
+            with patch.object(disp.adb, "list_device_sync_files", return_value=set()):
+                disp._monitor_on_device_batch("S1", info, acc, batch)
 
             st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
             st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B2'").fetchone()["status"]
@@ -382,7 +380,7 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertIsNone(db.get_active_batch())
             db.close()
 
-    def test_r2_google_email_guard_stignore_64bit_hash_and_multipeer_syncthing(self) -> None:
+    def test_r2_google_email_guard_and_64bit_flat_hash(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             acc = _make_account(root, "alice", google_email="owner@example.com")
@@ -408,39 +406,14 @@ class TestRedTeamRegressions(unittest.TestCase):
             plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
             self.assertEqual(plan["google_email"], "owner@example.com")
 
-            # 3) .stignore created + 64-bit flat filename round-trips through extract_canonical_stem
-            ensure_stignore(acc.staging_dir)
-            self.assertIn(".*.tmp", (acc.staging_dir / ".stignore").read_text(encoding="utf-8"))
+            # 3) 64-bit flat filename round-trips through extract_canonical_stem
             flat = make_safe_flat_name("MobileBackup/iPhone/2023/09/IMG_3010.HEIC")
             self.assertEqual(extract_canonical_stem(flat), "img_3010")
-
-            # 4) Multi-peer Syncthing takes MINIMUM completion (non-phone peer 100% does NOT spoof delivered=True)
-            st_client = SyncthingClient(cfg)
-            def fake_get_json(path: str):
-                if path == "/rest/config/folders":
-                    return [{"id": "pixel-alice", "devices": [{"deviceID": "SELF"}, {"deviceID": "MAC"}, {"deviceID": "PIXEL"}]}]
-                if path.startswith("/rest/db/status"):
-                    return {"state": "idle", "localFiles": 5}
-                if path == "/rest/system/status":
-                    return {"myID": "SELF"}
-                if path == "/rest/system/connections":
-                    return {"connections": {"MAC": {"connected": True}, "PIXEL": {"connected": True}}}
-                if "device=MAC" in path:
-                    return {"completion": 100.0, "needItems": 0, "needBytes": 0, "globalItems": 5}
-                if "device=PIXEL" in path:
-                    return {"completion": 20.0, "needItems": 4, "needBytes": 4000, "globalItems": 5}
-                return None
-
-            with patch.object(st_client, "_get_json", side_effect=fake_get_json):
-                comp = st_client.get_folder_completion("pixel-alice", expected_files=5)
-            self.assertFalse(comp["delivered"])
-            self.assertEqual(comp["completion"], 20.0)
-            self.assertEqual(comp["need_items"], 4)
             db.close()
 
-    def test_r3_p0_1_failed_freeup_never_disarms_vanish_guard_both_transports(self) -> None:
+    def test_r3_p0_1_failed_freeup_never_disarms_vanish_guard_both_users(self) -> None:
         import time as _t
-        for transport, uid in (("syncthing", 10), ("adb", 0)):
+        for transport, uid in (("adb", 10), ("adb", 0)):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 acc = _make_account(root, "acc", uid=uid, transport=transport)
@@ -497,31 +470,21 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(st_item, "staged")
             disp.db.close()
 
-    def test_r3_p0_3_syncthing_api_error_preserves_staging_and_batch(self) -> None:
+    def test_r3_p0_3_mediastore_query_error_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
-            acc.staging_dir.mkdir(parents=True, exist_ok=True)
-            staged_file = acc.staging_dir / "IMG_12.heic"
-            staged_file.write_bytes(b"real-payload")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             cfg = _make_test_config(root, (acc,))
-            disp = Dispatcher(cfg)
-            disp.db.upsert_discovered("bob", "2023/IMG_12.HEIC", "photo", 12, 1700000000.0)
-            disp.db.create_batch("bob-B12", "bob")
-            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
-            disp.db.mark_item_staged(row_id, "bob-B12", "IMG_12.heic", 12)
-            batch = disp.db.get_active_batch()
+            adb = AdbController(cfg)
 
-            with patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
-                 patch.object(disp.adb, "nudge_syncthing_foreground"), \
-                 patch.object(disp.syncthing, "trigger_scan", return_value=False), \
-                 patch.object(disp.syncthing, "_get_json", return_value=None):
-                disp._deliver_batch_via_syncthing("S1", acc, batch)
-
-            self.assertTrue(staged_file.exists(), "Staging file MUST NOT be deleted on transient Syncthing API error!")
-            st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B12'").fetchone()["status"]
-            self.assertEqual(st_batch, "pushing")
-            disp.db.close()
+            # Permission Denial or error text MUST return None (never empty set -> false backed_up!)
+            with patch.object(adb, "_shell", return_value=(0, "SecurityException: Permission Denial", "")):
+                self.assertIsNone(adb.list_device_sync_files("S1", acc.device_sync_dir, android_user_id=10))
+            with patch.object(adb, "_shell", return_value=(1, "", "Could not find provider: media")):
+                self.assertIsNone(adb.list_device_sync_files("S1", acc.device_sync_dir, android_user_id=10))
+            # Explicit "No result found." with rc=0 returns empty set
+            with patch.object(adb, "_shell", return_value=(0, "No result found.", "")):
+                self.assertEqual(adb.list_device_sync_files("S1", acc.device_sync_dir, android_user_id=10), set())
 
     def test_r3_p0_4_unmounted_empty_source_dir_never_marks_items_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -610,7 +573,7 @@ class TestRedTeamRegressions(unittest.TestCase):
         import time as _t
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             acc.staging_dir.mkdir(parents=True, exist_ok=True)
             cfg = _make_test_config(root, (acc,))
             disp = Dispatcher(cfg)
@@ -628,7 +591,8 @@ class TestRedTeamRegressions(unittest.TestCase):
                 freeup_executed_at=_t.time() - 600,
             )
             info = DeviceInfo(serial="S1", state="device", current_user_id=10, battery_temp_c=30.0, wifi_connected=True)
-            disp._monitor_on_device_batch("S1", info, acc, disp.db.get_active_batch())
+            with patch.object(disp.adb, "list_device_sync_files", return_value=set()):
+                disp._monitor_on_device_batch("S1", info, acc, disp.db.get_active_batch())
             st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
             st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B20'").fetchone()["status"]
             self.assertEqual(st_item, "on_device")
@@ -793,10 +757,10 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(reason, "keyguard_state_unverified")
             self.assertEqual(typed, [], "PIN MUST NEVER be typed when keyguard focus is unverified!")
 
-    def test_r5_p0_2_paused_syncthing_batch_never_deletes_staging_files(self) -> None:
+    def test_r5_p0_2_paused_staging_only_batch_never_deletes_staging_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="staging_only")
             acc.staging_dir.mkdir(parents=True, exist_ok=True)
             f_stage = acc.staging_dir / "IMG_88.heic"
             f_stage.write_bytes(b"payload")
@@ -813,7 +777,7 @@ class TestRedTeamRegressions(unittest.TestCase):
             with patch.object(disp.adb, "find_target_device", return_value=("S1", "ready", "Pixel")), \
                  patch.object(disp.adb, "get_device_info", return_value=info):
                 disp._step()
-            self.assertTrue(f_stage.exists(), "Paused Syncthing account MUST NOT delete staging files (would propagate delete to phone!)")
+            self.assertTrue(f_stage.exists(), "Paused staging_only account MUST NOT delete staging files!")
             disp.db.close()
 
     def test_r5_p0_3_scanner_partial_subdir_and_exif_error_fail_closed(self) -> None:
@@ -833,7 +797,6 @@ class TestRedTeamRegressions(unittest.TestCase):
                 pin_env="",
                 transport="adb",
                 device_sync_dir="/sdcard/DCIM/PixelSync_alice",
-                syncthing_folder_id="pixel-alice",
                 google_email="owner@example.com",
             )
             ok_dir = acc.source_root / "ok_sub"
@@ -927,7 +890,7 @@ class TestRedTeamRegressions(unittest.TestCase):
                     name="alice", enabled=True, source_root=root / "src", source_subdirs=(),
                     staging_dir=root / "staging" / "alice", android_user_id=0, profile_kind="primary",
                     profile_label="Owner", pin_env="TEST_PIN_R6", transport="adb",
-                    device_sync_dir="/sdcard/DCIM/PixelSync_alice", syncthing_folder_id="",
+                    device_sync_dir="/sdcard/DCIM/PixelSync_alice",
                     google_email="owner@example.com",
                 )
                 cfg = _make_test_config(root, (acc,))
@@ -1003,11 +966,11 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(plan_obj["trash_media_keys"], [])
             db.close()
 
-    def test_r7_p0_1_syncthing_slow_delete_settlement_absorbs_60s_propagation(self) -> None:
+    def test_r7_p0_1_post_freeup_delete_settlement_absorbs_delayed_clear(self) -> None:
         import time as _t
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             acc.staging_dir.mkdir(parents=True, exist_ok=True)
             f1 = acc.staging_dir / "IMG_1.heic"
             f2 = acc.staging_dir / "IMG_2.heic"
@@ -1024,7 +987,6 @@ class TestRedTeamRegressions(unittest.TestCase):
             disp.db.mark_batch_items_on_device_by_output("bob-B71", ["IMG_1.heic", "IMG_2.heic"])
             disp.db.update_batch("bob-B71", status="on_device", item_count=2, pushed_at=_t.time() - 3600, last_freeup_at=_t.time() - 3600)
 
-            # Simulate Syncthing-Fork reverse-delete taking 5 polls (~50s): f1 clears at poll 2, f2 clears at poll 5!
             poll_count = {"n": 0}
             fake_clock = {"t": 1000.0}
 
@@ -1034,25 +996,22 @@ class TestRedTeamRegressions(unittest.TestCase):
             def fake_remaining(_serial: str, _acc: AccountProfile):
                 poll_count["n"] += 1
                 if poll_count["n"] == 1:
-                    return {"IMG_1.heic", "IMG_2.heic"}  # initial check before freeup
+                    return {"IMG_1.heic", "IMG_2.heic"}
                 if poll_count["n"] <= 2:
                     return {"IMG_1.heic", "IMG_2.heic"}
-                if poll_count["n"] <= 5:
-                    return {"IMG_2.heic"}  # partial propagation after 20-50s
-                return set()  # fully propagated at ~60s!
+                if poll_count["n"] <= 4:
+                    return {"IMG_2.heic"}
+                return set()
 
             info = DeviceInfo(serial="S1", state="device", current_user_id=10, battery_temp_c=30.0, wifi_connected=True)
             with patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "freed_ok", "detail": "ok"}), \
-                 patch.object(disp.adb, "nudge_syncthing_foreground"), \
-                 patch.object(disp.adb, "stop_syncthing_app"), \
-                 patch.object(disp.syncthing, "trigger_scan", return_value=True), \
                  patch.object(disp, "_get_remaining_output_names", side_effect=fake_remaining), \
                  patch("time.sleep", side_effect=fake_sleep), \
                  patch("time.monotonic", side_effect=lambda: fake_clock["t"]):
                 disp._monitor_on_device_batch("S1", info, acc, disp.db.get_active_batch())
 
             b = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B71'").fetchone()
-            self.assertEqual(b["status"], "completed", "60s Syncthing delete propagation MUST settle cleanly without deadlocking in stuck!")
+            self.assertEqual(b["status"], "completed")
             statuses = [r["status"] for r in disp.db.conn.execute("SELECT status FROM items ORDER BY id").fetchall()]
             self.assertEqual(statuses, ["backed_up", "backed_up"])
             disp.db.close()
@@ -1106,7 +1065,7 @@ class TestRedTeamRegressions(unittest.TestCase):
                     name="alice", enabled=True, source_root=root / "src", source_subdirs=(),
                     staging_dir=root / "staging" / "alice", android_user_id=0, profile_kind="primary",
                     profile_label="Owner", pin_env="TEST_PIN_R7", transport="adb",
-                    device_sync_dir="/sdcard/DCIM/PixelSync_alice", syncthing_folder_id="",
+                    device_sync_dir="/sdcard/DCIM/PixelSync_alice",
                     google_email="owner@example.com",
                 )
                 cfg = _make_test_config(root, (acc,))
@@ -1205,53 +1164,51 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(row["size"], len(b"edited_larger_heic_payload"))
             db.close()
 
-    def test_r8_p0_2_syncthing_per_file_index_verification(self) -> None:
-        from app.syncthing_client import SyncthingClient
+    def test_r8_p0_2_mediastore_secondary_user_push_and_sha256_verify(self) -> None:
+        from app.adb_ctrl import sha256_file
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = _make_test_config(root, (_make_account(root, "bob", uid=10, transport="syncthing"),))
-            st = SyncthingClient(cfg)
+            acc = _make_account(root, "bob", uid=10, transport="adb")
+            local_file = root / "IMG_10.heic"
+            local_file.write_bytes(b"motion-photo-payload-bytes")
+            expected_sha = sha256_file(local_file)
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
 
-            # Case 1: localFiles=10 >= 1 (stale count), but /rest/db/file says IMG_NEW.heic is NOT indexed -> delivered=False!
-            def fake_get_unindexed(path: str):
-                if path == "/rest/config/folders":
-                    return [{"id": "pixel-bob", "devices": [{"deviceID": "ME"}, {"deviceID": "P1"}]}]
-                if path.startswith("/rest/db/status"):
-                    return {"state": "idle", "localFiles": 10}
-                if path.startswith("/rest/db/file"):
-                    return {"local": {}, "global": {}}
-                if path == "/rest/system/status":
-                    return {"myID": "ME"}
-                if path == "/rest/system/connections":
-                    return {"connections": {"P1": {"connected": True}}}
-                if path.startswith("/rest/db/completion"):
-                    return {"completion": 100.0, "needItems": 0, "needBytes": 0, "globalItems": 10}
-                return None
+            shell_calls: list[str] = []
 
-            with patch.object(st, "_get_json", side_effect=fake_get_unindexed):
-                res1 = st.get_folder_completion("pixel-bob", expected_files=1, expected_filenames=["IMG_NEW.heic"])
-            self.assertFalse(res1["files_verified"])
-            self.assertFalse(res1["delivered"])
+            def fake_shell(serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                shell_calls.append(cmd)
+                if cmd.startswith("stat -c %s"):
+                    return 0, str(local_file.stat().st_size), ""
+                if cmd.startswith("content query --user 10") and "is_pending=1" in cmd:
+                    return 0, "Row: 0 _id=420", ""
+                if cmd.startswith("content query --user 10") and "images/media" in cmd and "is_pending=0" in cmd:
+                    return 0, f"Row: 0 _id=420, _display_name=IMG_10.heic, _size={local_file.stat().st_size}, is_pending=0", ""
+                if cmd.startswith("content query --user 10") and "video/media" in cmd:
+                    return 0, "No result found.", ""
+                if cmd.startswith("content read --user 10") and "sha256sum" in cmd:
+                    return 0, f"{expected_sha}  -", ""
+                return 0, "", ""
 
-            # Case 2: /rest/db/file confirms IMG_NEW.heic is indexed locally & matches global version -> delivered=True!
-            def fake_get_indexed(path: str):
-                if path.startswith("/rest/db/file"):
-                    return {
-                        "local": {"name": "IMG_NEW.heic", "size": 1234, "deleted": False, "invalid": False, "version": ["ME:1"]},
-                        "global": {"name": "IMG_NEW.heic", "size": 1234, "deleted": False, "invalid": False, "version": ["ME:1"]},
-                    }
-                return fake_get_unindexed(path)
+            with patch.object(adb, "_shell", side_effect=fake_shell), \
+                 patch.object(adb, "_run", return_value=subprocess.CompletedProcess(["adb", "push"], 0, "", "")):
+                adb.push_file("S1", acc.device_sync_dir, local_file, "IMG_10.heic", android_user_id=10)
+                listed = adb.list_device_sync_files("S1", acc.device_sync_dir, android_user_id=10)
+                mismatched = adb.verify_pushed_hashes("S1", acc.device_sync_dir, {"IMG_10.heic": expected_sha}, android_user_id=10)
 
-            with patch.object(st, "_get_json", side_effect=fake_get_indexed):
-                res2 = st.get_folder_completion("pixel-bob", expected_files=1, expected_filenames=["IMG_NEW.heic"])
-            self.assertTrue(res2["files_verified"])
-            self.assertTrue(res2["delivered"])
+            self.assertEqual(listed, {"IMG_10.heic"})
+            self.assertEqual(mismatched, [])
+            self.assertTrue(any("content insert --user 10" in c and "is_pending:i:1" in c for c in shell_calls))
+            self.assertTrue(any("content write --user 10 --uri content://media/external/images/media/420" in c for c in shell_calls))
+            self.assertTrue(any("content update --user 10 --uri content://media/external/images/media/420" in c and "is_pending:i:0" in c for c in shell_calls))
+            self.assertTrue(any("rm -f /data/local/tmp/.pixel_sync_xfer_" in c for c in shell_calls))
 
     def test_r8_p0_3_two_phase_publish_prevents_staging_orphan_on_db_fail(self) -> None:
         from app.db import BatchNotActiveError
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             d1 = acc.source_root / "2026"
             d1.mkdir(parents=True, exist_ok=True)
             f1 = d1 / "IMG_1.JPG"
@@ -1269,7 +1226,7 @@ class TestRedTeamRegressions(unittest.TestCase):
                  patch.object(disp.db, "mark_item_staged", side_effect=BatchNotActiveError("abandoned")):
                 bid = disp.prepare_batch(acc, 1024 * 1024, 10)
             self.assertIsNone(bid)
-            # Zero visible files AND zero leftover .tmp files in Syncthing staging dir!
+            # Zero visible files AND zero leftover .tmp files in staging dir!
             visible = [p.name for p in acc.staging_dir.iterdir() if not p.name.startswith(".")]
             tmps = [p.name for p in acc.staging_dir.iterdir() if p.name.endswith(".tmp")]
             self.assertEqual(visible, [])
@@ -1287,7 +1244,7 @@ class TestRedTeamRegressions(unittest.TestCase):
                     name="alice", enabled=True, source_root=root / "src", source_subdirs=(),
                     staging_dir=root / "staging" / "alice", android_user_id=0, profile_kind="primary",
                     profile_label="Owner", pin_env="TEST_PIN_R8", transport="adb",
-                    device_sync_dir="/sdcard/DCIM/PixelSync_alice", syncthing_folder_id="",
+                    device_sync_dir="/sdcard/DCIM/PixelSync_alice",
                     google_email="right.owner@example.com",
                 )
                 cfg = _make_test_config(root, (acc,))
@@ -1455,7 +1412,7 @@ class TestRedTeamRegressions(unittest.TestCase):
     def test_r10_p0_1_recover_preparing_completes_two_phase_publish_before_tmp_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc = _make_account(root, "bob", uid=10, transport="adb")
             acc.staging_dir.mkdir(parents=True, exist_ok=True)
             cfg = _make_test_config(root, (acc,))
             disp = Dispatcher(cfg)

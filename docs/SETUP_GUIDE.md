@@ -1,6 +1,6 @@
-# Pixel 1 首次接入与验收手册（群晖本机版）
+# Pixel 1 首次接入与验收手册（群晖单容器纯 USB-ADB 版）
 
-> 当前群晖环境（`192.0.2.10:/volume1/docker/pixel-photo-sync`）默认开启 **`TEST_LIMIT=5`** 试跑护栏：每个账号首次只会精选 **3 组 Live Photo + 1 张普通照片 + 1 个小视频** 推送验收，在你亲自确认全部无误并手动改为 `TEST_LIMIT=0` 之前，**绝不会推送全量 239 GB 照片**。
+> 当前群晖环境（`192.0.2.10:/volume1/docker/pixel-photo-sync`）仅运行 1 个 `pixel-photo-sync` 容器，**无需安装 Syncthing 或任何手机端第三方同步 App**；默认开启 **`TEST_LIMIT=5`** 试跑护栏：每个账号首次只会精选 **3 组 Live Photo + 1 张普通照片 + 1 个小视频** 推送验收，在你亲自确认全部无误并手动改为 `TEST_LIMIT=0` 之前，**绝不会推送全量 239 GB 照片**。
 
 ---
 
@@ -28,7 +28,7 @@
 
 ---
 
-## 第二步：Pixel 1 手机端基础准备（原厂锁 BL / 未 Root）
+## 第二步：Pixel 1 手机端基础准备（原厂锁 BL / 未 Root · 零第三方 App）
 
 1. **保持原厂未 Root、锁 Bootloader**，确保 Play 保护机制认证正常。
 2. **关闭省电模式（Battery Saver）**，连接稳定 5GHz Wi-Fi，机身放置在通风散热良好处。
@@ -45,48 +45,23 @@
 2. 解锁 Pixel 1 主用户，在弹出的「允许 USB 调试吗？」窗口中：
    - **勾选「一律允许使用这台计算机进行调试」**；
    - 点击 **允许**。（ADB 密钥已持久化在 `/volume1/docker/pixel-photo-sync/data/adb-home/.android/adbkey`，容器重建后长期免弹窗。）
-3. 在群晖 `192.0.2.10` 探测手机用户与权限：
+3. 在群晖 `192.0.2.10` 探测手机用户与 MediaStore 权限：
    ```bash
    docker exec pixel-photo-sync pixel-sync inspect-profiles
    ```
+   确认输出中：
+   - 主用户 `adb_storage_readable: true`
+   - 副用户（如 `id: 10`）`adb_mediastore_accessible: true`（说明 Android 10 原生 MediaStore 跨用户 ADB 通道畅通）。
 4. **按实际输出核对 `/volume1/docker/pixel-photo-sync/profiles.json`**：
    - `alice`：`android_user_id` 对应主用户（通常 `0`），`profile_label` 改成快捷设置里显示的精确名称（如 `"机主"` 或 `"Owner"`）。
-   - `bob`：`android_user_id` 改成副用户实际 ID（通常 `10`），`profile_kind` 按 `is_work_profile` 设为 `"secondary"`（多用户）或 `"work"`（工作资料），`profile_label` 改成副用户在快捷设置里显示的精确名称。
+   - `bob`：`android_user_id` 改成副用户实际 ID（通常 `10`），`profile_kind` 按 `is_work_profile` 设为 `"secondary"`（多用户）或 `"work"`（工作资料），`profile_label` 改成副用户在快捷设置里显示的精确名称，`transport` 为 `"adb"`。
    - 修改后执行 `cd /volume1/docker/pixel-photo-sync && docker compose restart pixel-photo-sync`。
 
 ---
 
-## 第四步：副 Profile 配对 Syncthing-Fork（仅需一次，独立端口 `:8385`）
+## 第四步：小批量真机端到端验收（`TEST_LIMIT=5`）
 
-> 群晖本机已运行原生 Syncthing（占用 `:8384` / `:22000`）。本方案的伴生 `pixel-syncthing` 容器使用独立端口 **WebUI HTTPS `:8385` / 数据同步 `:22001`**，物理上**仅挂载 `./staging/bob`**，与原生 Syncthing 零冲突、与照片源目录完全隔离。
-
-1. 在 Pixel 1 切换到 **副 Profile（`bob`）**，安装开源的 **Syncthing-Fork**（F-Droid 或 Google Play），授予「全部文件存储权限」，并在系统电池优化中设为**不受限制**。
-2. 在群晖 `192.0.2.10` 查看伴生 Syncthing WebUI 账密：
-   ```bash
-   cat /volume1/docker/pixel-photo-sync/.syncthing-gui-creds
-   ```
-3. 在电脑浏览器打开 **`https://192.0.2.10:8385`**（信任自签证书），使用上述账密登录。
-4. 添加设备 & 共享目录：
-   - **添加远程设备**：扫描或输入手机副 Profile Syncthing-Fork 的设备 ID；
-   - **添加文件夹**：
-     - 文件夹 ID（Folder ID）：必须严格填写 **`pixel-bob`**；
-     - 文件夹路径（Folder Path）：**`/var/syncthing/staging/bob`**；
-     - 共享对象：勾选 Pixel 1 副 Profile 设备；
-     - 文件夹类型：**发送与接收（Send & Receive）**。
-5. 在手机副 Profile Syncthing-Fork 接受配对与共享目录：
-   - 本地目录指向 **`DCIM/PixelSync_bob`**；
-   - 类型设为 **发送与接收（Send & Receive）**（Google Photos 原生释放空间后反向清空宿主机 `staging/bob` 触发下一批）。
-6. 在群晖 `192.0.2.10` 确认识别成功：
-   ```bash
-   docker exec pixel-photo-sync pixel-sync status
-   ```
-   确认 `bob` 的 Syncthing 行显示 `configured=True connected=True`。
-
----
-
-## 第五步：小批量真机端到端验收（`TEST_LIMIT=5`）
-
-1. 等待调度器自动推送首批 5 样本，分别在 Pixel 1 的两个 Profile 打开 Google Photos → 合集/库 → **设备上的照片**，为 **`PixelSync_alice`** 与 **`PixelSync_bob`** 开启 **备份** 开关（空文件夹默认不显示，收到首批样本后立即可见）。
+1. 等待调度器自动推送首批 5 样本（主用户 `alice` 走直通 `adb push`，副用户 `bob` 走 Android 10 `adb content` MediaStore），分别在 Pixel 1 的两个 Profile 打开 Google Photos → 合集/库 → **设备上的照片**，为 **`PixelSync_alice`** 与 **`PixelSync_bob`** 开启 **备份** 开关（空文件夹默认不显示，收到首批样本后立即可见）。
 2. 在 `photos.google.com` 网页端与手机端核查：
    - [ ] 3 组 iPhone Live Photo 显示动态角标且**播放流畅、带原声**；
    - [ ] 详情显示 **原拍摄时间、GPS 保留** 且 **原画质不占 Google 账户存储空间**；
@@ -95,7 +70,7 @@
 
 ---
 
-## 第六步：（可选）先导入云端清单跳过旧照，再放开全量轮转
+## 第五步：（可选）先导入云端清单跳过旧照，再放开全量轮转
 
 若云端已有大量旧照，建议先按 **[云端跳过与清理指南](CLOUD_CLEANUP_GUIDE.md)** 导入清单跳过已有完好照片，再放开全量：
 
