@@ -1,0 +1,1456 @@
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+
+def _fresh_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+from app.adb_ctrl import AdbController, DeviceInfo
+from app.cloud_sync import extract_canonical_stem, import_cloud_inventory, plan_cloud_cleanup
+from app.config import AccountProfile, Config
+from app.db import ProgressDB
+from app.dispatcher import Dispatcher
+from app.muxer_wrap import ensure_stignore, make_safe_flat_name
+from app.syncthing_client import SyncthingClient
+
+
+def _make_test_config(root: Path, accounts: tuple[AccountProfile, ...]) -> Config:
+    return Config(
+        profiles_path=root / "profiles.json",
+        accounts=accounts,
+        staging_root=root / "staging",
+        work_dir=root / "work",
+        data_dir=root / "data",
+        db_path=root / "data" / "progress.db",
+        logs_dir=root / "data" / "logs",
+        stability_seconds=120,
+        batch_max_bytes=2 * 1024**3,
+        batch_max_files=200,
+        min_device_free_mb=4096,
+        max_battery_temp_c=42.0,
+        resume_battery_temp_c=36.0,
+        test_limit=5,
+        adb_server_socket="tcp:127.0.0.1:15037",
+        adb_device_serial="",
+        pixel_model_filter="pixel|sailfish|marlin",
+        syncthing_url="http://127.0.0.1:8384",
+        syncthing_config_xml=root / "syncthing" / "config.xml",
+        scan_interval_sec=300,
+        loop_interval_sec=30,
+        min_wait_after_push_sec=90,
+        upload_sample_interval_sec=60,
+        upload_idle_windows=3,
+        upload_idle_threshold_bytes=262144,
+        periodic_freeup_sec=1200,
+        max_stuck_freeup_attempts=6,
+        tg_relay_url="http://127.0.0.1:8877/v1/send",
+        tg_thread_id=7,
+        tg_enabled=False,
+    )
+
+
+def _make_account(
+    root: Path,
+    name: str = "alice",
+    uid: int = 0,
+    transport: str = "adb",
+    google_email: str = "owner@example.com",
+) -> AccountProfile:
+    return AccountProfile(
+        name=name,
+        enabled=True,
+        source_root=root / "src" / name,
+        source_subdirs=(),
+        staging_dir=root / "staging" / name,
+        android_user_id=uid,
+        profile_kind="primary" if uid == 0 else "secondary",
+        profile_label="Owner" if uid == 0 else name,
+        pin_env="",
+        transport=transport,
+        device_sync_dir=f"/sdcard/DCIM/PixelSync_{name}",
+        syncthing_folder_id=f"pixel-{name}",
+        google_email=google_email,
+    )
+
+
+class TestRedTeamRegressions(unittest.TestCase):
+    def test_p0_1_pin_never_leaks_on_subprocess_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg)
+            secret_pin = "849271"
+            with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["adb", "shell", f"input text '{secret_pin}'"], 30)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    adb._shell("SER123", f"input text '{secret_pin}'", redact_on_error=True)
+                self.assertNotIn(secret_pin, str(ctx.exception))
+                self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_p0_2_db_single_active_batch_and_skipped_cloud_requeue(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = ProgressDB(root / "progress.db")
+            db.create_batch("alice-B1", "alice")
+            # Second concurrent active batch MUST fail at SQLite engine level
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.create_batch("bob-B2", "bob")
+
+            # skipped_cloud item modified locally MUST re-queue to pending
+            db.upsert_discovered("alice", "2023/IMG_1.HEIC", "photo", 1000, 1700000000.0)
+            db.conn.execute("UPDATE items SET status='skipped_cloud' WHERE rel_path='2023/IMG_1.HEIC'")
+            db.commit()
+            act = db.upsert_discovered("alice", "2023/IMG_1.HEIC", "photo", 2000, 1700000500.0)
+            self.assertEqual(act, "requeued")
+            status = db.conn.execute("SELECT status FROM items WHERE rel_path='2023/IMG_1.HEIC'").fetchone()["status"]
+            self.assertEqual(status, "pending")
+            db.close()
+
+    def test_p0_2_legacy_migration_without_batches_or_kv_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT UNIQUE, item_type TEXT, "
+                "size INTEGER, mtime REAL, paired_video_rel TEXT, paired_video_size INTEGER, paired_video_mtime REAL, "
+                "status TEXT, batch_id TEXT, output_name TEXT, output_size INTEGER, error_msg TEXT, retry_count INTEGER, "
+                "created_at REAL, updated_at REAL)"
+            )
+            conn.execute(
+                "INSERT INTO items(rel_path, item_type, size, mtime, status, created_at, updated_at) "
+                "VALUES('a.heic', 'live_photo', 100, 1.0, 'pending', 1.0, 1.0)"
+            )
+            conn.commit()
+            conn.close()
+            db = ProgressDB(db_path)
+            row = db.conn.execute("SELECT account, has_motion FROM items WHERE rel_path='a.heic'").fetchone()
+            self.assertEqual(row["account"], "alice")
+            self.assertEqual(row["has_motion"], 1)
+            db.close()
+
+    def test_p0_3_launch_app_uses_resolved_component_for_secondary_user(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root, "bob", uid=10, transport="syncthing"),))
+            adb = AdbController(cfg)
+            calls: list[str] = []
+
+            def fake_shell(serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                calls.append(cmd)
+                if "resolve-activity" in cmd:
+                    return 0, "com.google.android.apps.photos/.home.HomeActivity", ""
+                if "am start --user 10 -n" in cmd:
+                    return 0, "Starting: Intent", ""
+                return 1, "", "unexpected"
+
+            with patch.object(adb, "_shell", side_effect=fake_shell):
+                ok = adb._launch_app("SER1", "com.google.android.apps.photos", android_user_id=10)
+            self.assertTrue(ok)
+            self.assertTrue(any("resolve-activity --brief --user 10" in c for c in calls))
+            self.assertTrue(any("am start --user 10 -n com.google.android.apps.photos/.home.HomeActivity" in c for c in calls))
+
+    def test_p0_2_syncthing_premature_empty_staging_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_1.HEIC", "photo", 1000, 1700000000.0)
+            disp.db.create_batch("bob-B1", "bob")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "bob-B1", "IMG_1.heic", 1000)
+            disp.db.mark_batch_items_status("bob-B1", "staged", "on_device")
+            import time as _t
+            disp.db.update_batch("bob-B1", status="on_device", pushed_at=_t.time(), last_freeup_at=None)
+
+            from app.adb_ctrl import DeviceInfo
+            info = DeviceInfo(serial="S1", state="device", current_user_id=10, wifi_connected=True)
+            batch = disp.db.get_active_batch()
+            disp._monitor_on_device_batch("S1", info, acc, batch)
+
+            # Must NOT mark backed_up when staging emptied before any Free up space ever ran!
+            st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
+            st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B1'").fetchone()["status"]
+            self.assertEqual(st_item, "on_device")
+            self.assertEqual(st_batch, "stuck")
+            disp.db.close()
+
+    def test_canonical_stem_normalizes_and_separates_bursts(self) -> None:
+        self.assertEqual(extract_canonical_stem("iPhone_2023_09_IMG_3010_eb926f1234.heic"), "img_3010")
+        self.assertEqual(extract_canonical_stem("IMG_3010.HEIC"), "img_3010")
+        self.assertEqual(extract_canonical_stem("IMG_3010(1).MOV"), "img_3010")
+        self.assertEqual(extract_canonical_stem("MVIMG_20261201_075416.jpg"), "mvimg_20261201_075416")
+        self.assertNotEqual(extract_canonical_stem("IMG_3010.HEIC"), extract_canonical_stem("IMG_3011.HEIC"))
+
+    def test_import_cloud_account_guard_and_strict_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice")
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+
+            db.upsert_discovered("alice", "2023/IMG_1001.HEIC", "live_photo", 2000000, 1700000100.0, "2023/IMG_1001.MOV", 3000000, 1700000100.0, has_motion=True)
+            db.upsert_discovered("alice", "2023/IMG_1002.HEIC", "live_photo", 2100000, 1700000200.0, "2023/IMG_1002.MOV", 3100000, 1700000200.0, has_motion=True)
+            db.upsert_discovered("alice", "2023/IMG_1003.HEIC", "live_photo", 2200000, 1700000300.0, "2023/IMG_1003.MOV", 3200000, 1700000300.0, has_motion=True)
+            db.upsert_discovered("alice", "2023/IMG_1004.JPG", "photo", 1500000, 1700000400.0)
+            # Same stem & size as IMG_1004, but taken 1 year later -> MUST NOT SKIP
+            db.upsert_discovered("alice", "2024/IMG_1004.JPG", "photo", 1500000, 1731536400.0)
+            db.commit()
+
+            # Wrong account inventory MUST be rejected
+            wrong_inv = root / "wrong.json"
+            wrong_inv.write_text(
+                json.dumps({"account": "bob", "google_email": "owner@example.com", "exported_at": _fresh_iso(), "items": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                import_cloud_inventory(cfg, db, acc, wrong_inv, apply=False)
+
+            cloud = {
+                "account": "alice",
+                "google_email": "owner@example.com",
+                "exported_at": _fresh_iso(),
+                "items": [
+                    {"mediaKey": "m1", "dedupKey": "d1", "fileName": "IMG_1001.HEIC", "timestamp": 1700000100000, "resWidth": 4032, "resHeight": 3024, "size": 5000000, "isLivePhoto": True, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "m2", "dedupKey": "d2", "fileName": "IMG_1002.HEIC", "timestamp": 1700000200000, "resWidth": 4032, "resHeight": 3024, "size": 5200000, "isLivePhoto": True, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "m3", "dedupKey": "d3", "fileName": "IMG_1003.HEIC", "timestamp": 1700000300000, "resWidth": 4032, "resHeight": 3024, "size": 2200000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "m4", "dedupKey": "d4", "fileName": "IMG_1004.JPG", "timestamp": 1700000400000, "resWidth": 4032, "resHeight": 3024, "size": 1500000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                ],
+            }
+            inv = root / "cloud.json"
+            inv.write_text(json.dumps(cloud), encoding="utf-8")
+
+            res = import_cloud_inventory(cfg, db, acc, inv, skip_quota_consuming=False, apply=True)
+            self.assertEqual(res["skip_cloud_live"], 1)
+            self.assertEqual(res["skip_cloud_exact"], 1)
+            self.assertEqual(res["keep_to_reclaim_quota"], 1)
+            self.assertEqual(res["keep_to_replace_static"], 1)
+            self.assertEqual(res["keep_new"], 1)  # 2024/IMG_1004.JPG NOT skipped!
+            self.assertEqual(res["saved_bytes"], 2000000 + 3000000 + 1500000)
+
+            statuses = {r["rel_path"]: r["status"] for r in db.conn.execute("SELECT rel_path, status FROM items").fetchall()}
+            self.assertEqual(statuses["2024/IMG_1004.JPG"], "pending")
+            db.close()
+
+    def test_p0_4_and_p0_5_cleanup_fail_closed_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cloud = {
+                "account": "alice",
+                "google_email": "owner@example.com",
+                "exported_at": _fresh_iso(),
+                "items": [
+                    # 1+2) Live + old static + orphan 2s MOV -> auto trash old static & orphan MOV
+                    {"mediaKey": "live_new", "dedupKey": "dk_live", "fileName": "iPhone_2023_09_IMG_3010_eb926f1234.heic", "timestamp": 1700001000000, "creationTimestamp": 1798000000000, "resWidth": 4032, "resHeight": 3024, "size": 5900000, "isLivePhoto": True, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "static_old", "dedupKey": "dk_static", "fileName": "IMG_3010.HEIC", "timestamp": 1700001000500, "creationTimestamp": 1700005000000, "resWidth": 3024, "resHeight": 4032, "size": 2300000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "mov_orphan", "dedupKey": "dk_mov", "fileName": "IMG_3010.MOV", "timestamp": 1700001000000, "creationTimestamp": 1700005001000, "resWidth": 1440, "resHeight": 1080, "size": 3500000, "duration": 2100, "isLivePhoto": False, "takesUpSpace": True, "isOwned": True},
+                    # Burst sibling same second -> NEVER trashed
+                    {"mediaKey": "burst_sibling", "dedupKey": "dk_burst", "fileName": "IMG_3011.HEIC", "timestamp": 1700001000200, "resWidth": 4032, "resHeight": 3024, "size": 2400000, "isLivePhoto": False, "takesUpSpace": False, "isOwned": True},
+                    # 3) Shared dedupKey with keeper -> MUST go to manual_review_only, NEVER auto-trash!
+                    {"mediaKey": "sh_keep", "dedupKey": "dk_shared", "fileName": "IMG_4000.JPG", "timestamp": 1700002000000, "resWidth": 4000, "resHeight": 3000, "size": 4000000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "sh_dup", "dedupKey": "dk_shared", "fileName": "IMG_4000.JPG", "timestamp": 1700002000000, "resWidth": 4000, "resHeight": 3000, "size": 4000000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    # 4) Edited variant (same stem/time/dims, DIFFERENT size, both zero quota) -> MUST go to manual_review_only!
+                    {"mediaKey": "ed_v1", "dedupKey": "dk_v1", "fileName": "IMG_5000.JPG", "timestamp": 1700003000000, "resWidth": 4000, "resHeight": 3000, "size": 5000000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "ed_v2", "dedupKey": "dk_v2", "fileName": "IMG_5000(1).JPG", "timestamp": 1700003000000, "resWidth": 4000, "resHeight": 3000, "size": 3100000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    # 5) Missing dimensions -> fail-closed, NEVER auto-trashed!
+                    {"mediaKey": "nodim_1", "dedupKey": "dk_nd1", "fileName": "IMG_6000.JPG", "timestamp": 1700004000000, "resWidth": None, "resHeight": None, "size": 2000000, "isLivePhoto": False, "takesUpSpace": False, "isOwned": True},
+                    {"mediaKey": "nodim_2", "dedupKey": "dk_nd2", "fileName": "IMG_6000.JPG", "timestamp": 1700004000000, "resWidth": 4000, "resHeight": 3000, "size": 2000000, "isLivePhoto": False, "takesUpSpace": True, "isOwned": True},
+                    # 6) Exact same-size duplicate with distinct dedupKeys -> auto-trash older/inferior copy
+                    {"mediaKey": "ex_keep", "dedupKey": "dk_ex1", "fileName": "IMG_7000.JPG", "timestamp": 1700005000000, "resWidth": 4000, "resHeight": 3000, "size": 4500000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                    {"mediaKey": "ex_dup", "dedupKey": "dk_ex2", "fileName": "IMG_7000(1).JPG", "timestamp": 1700005000000, "resWidth": 4000, "resHeight": 3000, "size": 4500000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": False, "isOwned": True},
+                ],
+            }
+            inv = root / "cloud.json"
+            inv.write_text(json.dumps(cloud), encoding="utf-8")
+
+            res = plan_cloud_cleanup("alice", inv, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(set(plan["trash_media_keys"]), {"static_old", "mov_orphan", "ex_dup"})
+            self.assertEqual(len(plan["trash_media_keys"]), len(plan["trash_dedup_keys"]))
+            self.assertNotIn("burst_sibling", plan["trash_media_keys"])
+            self.assertNotIn("sh_dup", plan["trash_media_keys"])
+            self.assertNotIn("ed_v2", plan["trash_media_keys"])
+            self.assertNotIn("nodim_2", plan["trash_media_keys"])
+            self.assertEqual(plan["summary"]["manual_review_only"], 2)
+
+    def test_r2_syncthing_late_wipe_beyond_120s_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_2.HEIC", "photo", 1000, 1700000000.0)
+            disp.db.create_batch("bob-B2", "bob")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "bob-B2", "IMG_2.heic", 1000)
+            disp.db.mark_batch_items_status("bob-B2", "staged", "on_device")
+            import time as _t
+            # 1 hour AFTER pushed_at (well beyond 120s), still no freeup ever ran!
+            disp.db.update_batch("bob-B2", status="on_device", pushed_at=_t.time() - 3600, last_freeup_at=None)
+
+            info = DeviceInfo(serial="S1", state="device", current_user_id=10, wifi_connected=True)
+            batch = disp.db.get_active_batch()
+            disp._monitor_on_device_batch("S1", info, acc, batch)
+
+            st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
+            st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B2'").fetchone()["status"]
+            self.assertEqual(st_item, "on_device")
+            self.assertEqual(st_batch, "stuck")
+            disp.db.close()
+
+    def test_r2_verify_pushed_hashes_fail_closed_and_empty_push_never_completes_test(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+
+            # 1) verify_pushed_hashes returns None when sha256sum fails on device
+            with patch.object(disp.adb, "_shell", return_value=(127, "", "sha256sum: not found")):
+                self.assertIsNone(disp.adb.verify_pushed_hashes("S1", acc.device_sync_dir, {"a.jpg": "deadbeef"}))
+
+            # 2) All staged files missing before push -> batch abandoned, test_completed stays 0!
+            disp.db.upsert_discovered("alice", "2023/IMG_9.JPG", "photo", 1000, 1700000000.0)
+            disp.db.create_batch("alice-B9", "alice")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "alice-B9", "missing_staged.jpg", 1000)
+            batch = disp.db.get_active_batch()
+            with patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(disp.adb, "list_device_sync_files", return_value=set()):
+                disp._push_batch_via_adb("S1", acc, batch)
+
+            b_status = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='alice-B9'").fetchone()["status"]
+            self.assertEqual(b_status, "abandoned")
+            self.assertEqual(disp.db.get_kv("alice:test_completed", "0"), "0")
+            disp.db.close()
+
+    def test_r2_legacy_two_active_batches_migration_and_abandon_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "dup_active.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL DEFAULT 'alice',
+                    rel_path TEXT NOT NULL, item_type TEXT NOT NULL, has_motion INTEGER NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL, mtime REAL NOT NULL, paired_video_rel TEXT,
+                    paired_video_size INTEGER DEFAULT 0, paired_video_mtime REAL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending', batch_id TEXT, output_name TEXT,
+                    output_size INTEGER DEFAULT 0, error_msg TEXT, retry_count INTEGER DEFAULT 0,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(account, rel_path)
+                );
+                CREATE TABLE batches (
+                    batch_id TEXT PRIMARY KEY, account TEXT NOT NULL DEFAULT 'alice',
+                    status TEXT NOT NULL, item_count INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0, freeup_attempts INTEGER NOT NULL DEFAULT 0,
+                    pushed_at REAL, last_freeup_at REAL, completed_at REAL, note TEXT,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL
+                );
+                INSERT INTO batches(batch_id, account, status, created_at, updated_at) VALUES
+                    ('B1', 'alice', 'on_device', 100.0, 100.0),
+                    ('B2', 'bob', 'stuck', 200.0, 200.0);
+                INSERT INTO items(account, rel_path, item_type, size, mtime, status, batch_id, created_at, updated_at) VALUES
+                    ('bob', 'x.jpg', 'photo', 100, 1.0, 'on_device', 'B2', 1.0, 1.0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            db = ProgressDB(db_path)
+            active = db.get_active_batch()
+            self.assertEqual(active["batch_id"], "B1")
+            b2 = db.conn.execute("SELECT status FROM batches WHERE batch_id='B2'").fetchone()["status"]
+            self.assertEqual(b2, "abandoned")
+            it_st = db.conn.execute("SELECT status FROM items WHERE rel_path='x.jpg'").fetchone()["status"]
+            self.assertEqual(it_st, "pending")
+
+            # Also test explicit abandon_batch escape hatch
+            res = db.abandon_batch("B1", reason="operator_abort")
+            self.assertEqual(res["batches_abandoned"], 1)
+            self.assertIsNone(db.get_active_batch())
+            db.close()
+
+    def test_r2_google_email_guard_stignore_64bit_hash_and_multipeer_syncthing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", google_email="owner@example.com")
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+
+            # 1) Wrong google_email rejected even if label says alice
+            bad_inv = root / "bad_email.json"
+            bad_inv.write_text(
+                json.dumps({"account": "alice", "google_email": "other@example.com", "exported_at": _fresh_iso(), "items": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                import_cloud_inventory(cfg, db, acc, bad_inv, apply=False)
+
+            # 2) Matching google_email propagated to cleanup plan
+            good_inv = root / "good_email.json"
+            good_inv.write_text(
+                json.dumps({"account": "alice", "google_email": "owner@example.com", "exported_at": _fresh_iso(), "items": []}),
+                encoding="utf-8",
+            )
+            res = plan_cloud_cleanup("alice", good_inv, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["google_email"], "owner@example.com")
+
+            # 3) .stignore created + 64-bit flat filename round-trips through extract_canonical_stem
+            ensure_stignore(acc.staging_dir)
+            self.assertIn(".*.tmp", (acc.staging_dir / ".stignore").read_text(encoding="utf-8"))
+            flat = make_safe_flat_name("MobileBackup/iPhone/2023/09/IMG_3010.HEIC")
+            self.assertEqual(extract_canonical_stem(flat), "img_3010")
+
+            # 4) Multi-peer Syncthing takes MINIMUM completion (non-phone peer 100% does NOT spoof delivered=True)
+            st_client = SyncthingClient(cfg)
+            def fake_get_json(path: str):
+                if path == "/rest/config/folders":
+                    return [{"id": "pixel-alice", "devices": [{"deviceID": "SELF"}, {"deviceID": "MAC"}, {"deviceID": "PIXEL"}]}]
+                if path.startswith("/rest/db/status"):
+                    return {"state": "idle", "localFiles": 5}
+                if path == "/rest/system/status":
+                    return {"myID": "SELF"}
+                if path == "/rest/system/connections":
+                    return {"connections": {"MAC": {"connected": True}, "PIXEL": {"connected": True}}}
+                if "device=MAC" in path:
+                    return {"completion": 100.0, "needItems": 0, "needBytes": 0, "globalItems": 5}
+                if "device=PIXEL" in path:
+                    return {"completion": 20.0, "needItems": 4, "needBytes": 4000, "globalItems": 5}
+                return None
+
+            with patch.object(st_client, "_get_json", side_effect=fake_get_json):
+                comp = st_client.get_folder_completion("pixel-alice", expected_files=5)
+            self.assertFalse(comp["delivered"])
+            self.assertEqual(comp["completion"], 20.0)
+            self.assertEqual(comp["need_items"], 4)
+            db.close()
+
+    def test_r3_p0_1_failed_freeup_never_disarms_vanish_guard_both_transports(self) -> None:
+        import time as _t
+        for transport, uid in (("syncthing", 10), ("adb", 0)):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                acc = _make_account(root, "acc", uid=uid, transport=transport)
+                acc.staging_dir.mkdir(parents=True, exist_ok=True)
+                cfg = _make_test_config(root, (acc,))
+                disp = Dispatcher(cfg)
+                disp.db.upsert_discovered("acc", "2023/IMG_10.HEIC", "photo", 1000, 1700000000.0)
+                disp.db.create_batch("acc-B10", "acc")
+                row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+                disp.db.mark_item_staged(row_id, "acc-B10", "IMG_10.heic", 1000)
+                disp.db.mark_batch_items_on_device_by_output("acc-B10", ["IMG_10.heic"])
+                # Simulate previous FAILED freeup attempt (pin_missing wrote last_freeup_at, NOT freeup_executed_at!)
+                disp.db.update_batch(
+                    "acc-B10",
+                    status="on_device",
+                    pushed_at=_t.time() - 3600,
+                    last_freeup_at=_t.time() - 600,
+                    freeup_executed_at=None,
+                )
+                info = DeviceInfo(serial="S1", state="device", current_user_id=uid, battery_temp_c=30.0, wifi_connected=True)
+                batch = disp.db.get_active_batch()
+                with patch.object(disp.adb, "list_device_sync_files", return_value=set()):
+                    disp._monitor_on_device_batch("S1", info, acc, batch)
+                st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
+                st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='acc-B10'").fetchone()["status"]
+                self.assertEqual(st_item, "on_device", f"{transport} must NOT mark backed_up after failed freeup")
+                self.assertEqual(st_batch, "stuck", f"{transport} must mark stuck")
+                disp.db.close()
+
+    def test_r3_p0_2_push_stuck_batch_never_finalizes_or_orphans_staged_items(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "2023/IMG_11.JPG", "photo", 1000, 1700000000.0)
+            disp.db.create_batch("alice-B11", "alice")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "alice-B11", "IMG_11.jpg", 1000)
+            disp.db.update_batch("alice-B11", status="stuck", note="adb_push_failed(5)")
+
+            info = DeviceInfo(serial="S1", state="device", current_user_id=0, battery_temp_c=30.0, free_mb=8000, wifi_connected=True)
+            with patch.object(disp.adb, "find_target_device", return_value=("S1", "ready", "Pixel")), \
+                 patch.object(disp.adb, "get_device_info", return_value=info):
+                disp._step()
+                # Even direct call to monitor or finalize MUST refuse to complete!
+                disp._monitor_on_device_batch("S1", info, acc, disp.db.get_active_batch())
+                disp._finalize_batch(acc, "alice-B11", "cleared")
+
+            st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='alice-B11'").fetchone()["status"]
+            st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
+            self.assertEqual(st_batch, "stuck")
+            self.assertEqual(st_item, "staged")
+            disp.db.close()
+
+    def test_r3_p0_3_syncthing_api_error_preserves_staging_and_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            staged_file = acc.staging_dir / "IMG_12.heic"
+            staged_file.write_bytes(b"real-payload")
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_12.HEIC", "photo", 12, 1700000000.0)
+            disp.db.create_batch("bob-B12", "bob")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "bob-B12", "IMG_12.heic", 12)
+            batch = disp.db.get_active_batch()
+
+            with patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(disp.adb, "nudge_syncthing_foreground"), \
+                 patch.object(disp.syncthing, "trigger_scan", return_value=False), \
+                 patch.object(disp.syncthing, "_get_json", return_value=None):
+                disp._deliver_batch_via_syncthing("S1", acc, batch)
+
+            self.assertTrue(staged_file.exists(), "Staging file MUST NOT be deleted on transient Syncthing API error!")
+            st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B12'").fetchone()["status"]
+            self.assertEqual(st_batch, "pushing")
+            disp.db.close()
+
+    def test_r3_p0_4_unmounted_empty_source_dir_never_marks_items_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            acc.source_root.mkdir(parents=True, exist_ok=True)  # Empty mountpoint!
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "2023/IMG_13.JPG", "photo", 1000, 1700000000.0)
+            disp.db.commit()
+
+            bid = disp.prepare_batch(acc, 10**9, 10)
+            self.assertIsNone(bid)
+            st_item = disp.db.conn.execute("SELECT status FROM items WHERE rel_path='2023/IMG_13.JPG'").fetchone()["status"]
+            self.assertEqual(st_item, "pending")
+            disp.db.close()
+
+    def test_r3_p0_5_android_datetime_stems_stay_unique_and_never_auto_trash_bursts(self) -> None:
+        a = extract_canonical_stem("IMG_20261224_075416.jpg")
+        b = extract_canonical_stem("IMG_20261224_075417.jpg")
+        self.assertEqual(a, "img_20261224_075416")
+        self.assertEqual(b, "img_20261224_075417")
+        self.assertNotEqual(a, b)
+        self.assertEqual(extract_canonical_stem("IMG_20261224_075416(1).JPG"), a)
+        self.assertEqual(extract_canonical_stem("Mi_2026_IMG_20261224_075416_1234abcd5678ef90.jpg"), a)
+        self.assertNotEqual(
+            extract_canonical_stem("IMG_20261224_075416_1.jpg"),
+            extract_canonical_stem("IMG_20261224_075416_2.jpg"),
+        )
+        self.assertNotEqual(
+            extract_canonical_stem("DSC_20261224_075416.jpg"),
+            extract_canonical_stem("DSC_20261224_075417.jpg"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Bare list inventory MUST be rejected (R3-P1-2)
+            bare_list = root / "bare.json"
+            bare_list.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                plan_cloud_cleanup("alice", bare_list, root / "out", expected_email="owner@example.com")
+
+            # Two adjacent-second Android burst frames with mixed quota MUST NEVER auto-trash!
+            burst_inv = root / "burst.json"
+            burst_inv.write_text(
+                json.dumps(
+                    {
+                        "account": "alice",
+                        "google_email": "owner@example.com",
+                        "exported_at": _fresh_iso(),
+                        "items": [
+                            {"mediaKey": "f1", "dedupKey": "dk1", "fileName": "IMG_20261224_075416.jpg", "timestamp": 1766534056000, "resWidth": 4000, "resHeight": 3000, "size": 4100000, "isLivePhoto": False, "takesUpSpace": False, "isOwned": True},
+                            {"mediaKey": "f2", "dedupKey": "dk2", "fileName": "IMG_20261224_075417.jpg", "timestamp": 1766534057000, "resWidth": 4000, "resHeight": 3000, "size": 4200000, "isLivePhoto": False, "takesUpSpace": True, "isOwned": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = plan_cloud_cleanup("alice", burst_inv, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["trash_media_keys"], [])
+            self.assertEqual(plan["summary"]["total_to_trash"], 0)
+
+    def test_r4_p0_1_dump_ui_xml_clears_stale_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg)
+            shell_cmds: list[str] = []
+
+            def fake_shell(serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                shell_cmds.append(cmd)
+                if cmd.startswith("rm -f"):
+                    return 0, "", ""
+                # Both uiautomator dumps fail with idle-state error
+                return 1, "", "ERROR: could not get idle state."
+
+            with patch.object(adb, "_shell", side_effect=fake_shell), \
+                 patch.object(adb, "_run") as mock_run:
+                res = adb._dump_ui_xml("S1")
+            self.assertIsNone(res)
+            self.assertTrue(shell_cmds[0].startswith("rm -f /data/local/tmp/pixel_sync_ui_"))
+            mock_run.assert_not_called()
+
+    def test_r4_p0_2_expired_freeup_window_blocks_vanish_after_partial_freeup(self) -> None:
+        import time as _t
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_20.HEIC", "photo", 1000, 1700000000.0)
+            disp.db.create_batch("bob-B20", "bob")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "bob-B20", "IMG_20.heic", 1000)
+            disp.db.mark_batch_items_on_device_by_output("bob-B20", ["IMG_20.heic"])
+            # Earlier freeup succeeded 10 minutes ago (beyond 300s bounded window!)
+            disp.db.update_batch(
+                "bob-B20",
+                status="on_device",
+                pushed_at=_t.time() - 3600,
+                last_freeup_at=_t.time() - 600,
+                freeup_executed_at=_t.time() - 600,
+            )
+            info = DeviceInfo(serial="S1", state="device", current_user_id=10, battery_temp_c=30.0, wifi_connected=True)
+            disp._monitor_on_device_batch("S1", info, acc, disp.db.get_active_batch())
+            st_item = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (row_id,)).fetchone()["status"]
+            st_batch = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B20'").fetchone()["status"]
+            self.assertEqual(st_item, "on_device")
+            self.assertEqual(st_batch, "stuck")
+            disp.db.close()
+
+    def test_r4_p0_3_and_4_early_exit_rotates_and_paused_staged_releases_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc1 = _make_account(root, "alice", uid=0, transport="adb")
+            acc2 = _make_account(root, "bob", uid=10, transport="adb")
+            acc1.staging_dir.mkdir(parents=True, exist_ok=True)
+            acc2.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc1, acc2))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "a.jpg", "photo", 100, 1700000000.0)
+            disp.db.upsert_discovered("bob", "b.jpg", "photo", 100, 1700000000.0)
+            disp.db.commit()
+
+            # 1) Paused account with staged-only active batch releases slot so sibling runs!
+            disp.db.create_batch("alice-B1", "alice")
+            row_id = disp.db.conn.execute("SELECT id FROM items WHERE account='alice'").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "alice-B1", "a.jpg", 100)
+            disp.db.update_batch("alice-B1", status="staged")
+            disp.db.set_paused(True, account="alice")
+            info = DeviceInfo(serial="S1", state="device", current_user_id=0, free_mb=8000, battery_temp_c=30.0, wifi_connected=True)
+            with patch.object(disp.adb, "find_target_device", return_value=("S1", "ready", "Pixel")), \
+                 patch.object(disp.adb, "get_device_info", return_value=info):
+                disp._step()
+            self.assertIsNone(disp.db.get_active_batch())
+            self.assertEqual(disp.db.get_kv("last_served_account"), "alice")
+            self.assertEqual(disp._pick_next_account().name, "bob")
+
+            # 2) Early exit on empty/unmounted source advances last_served_account!
+            disp.db.set_paused(False, account="alice")
+            acc2.source_root.mkdir(parents=True, exist_ok=True)  # Empty -> prepare_batch returns None
+            with patch.object(disp.adb, "find_target_device", return_value=("S1", "ready", "Pixel")), \
+                 patch.object(disp.adb, "get_device_info", return_value=info), \
+                 patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(disp.adb, "list_device_sync_files", return_value=set()):
+                disp._step()
+            self.assertEqual(disp.db.get_kv("last_served_account"), "bob")
+            disp.db.close()
+
+    def test_r4_p0_5_6_7_scanner_missing_recovery_orphan_mov_and_mvimg_preservation(self) -> None:
+        import os as _os
+        from app.scanner import scan_account
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            d1 = acc.source_root / "2026"
+            d1.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+
+            # 1) Missing file returns unchanged -> MUST recover to pending!
+            f_miss = d1 / "IMG_MISS.JPG"
+            f_miss.write_bytes(b"jpgdata12345")
+            old_ts = 1700000000.0
+            _os.utime(f_miss, (old_ts, old_ts))
+            db.upsert_discovered("alice", "2026/IMG_MISS.JPG", "photo", f_miss.stat().st_size, old_ts)
+            db.conn.execute("UPDATE items SET status='missing' WHERE rel_path='2026/IMG_MISS.JPG'")
+
+            # 2) Pending live_photo whose still HEIC vanished -> orphan MOV MUST be discovered as standalone video!
+            f_mov = d1 / "IMG_ORPHAN.MOV"
+            f_mov.write_bytes(b"movdata12345")
+            _os.utime(f_mov, (old_ts, old_ts))
+            db.upsert_discovered(
+                "alice", "2026/IMG_ORPHAN.HEIC", "live_photo", 999, old_ts,
+                paired_video_rel="2026/IMG_ORPHAN.MOV", paired_video_size=12, paired_video_mtime=old_ts, has_motion=True,
+            )
+
+            # 3) Backed-up Xiaomi MVIMG in separate folder without .mov -> adding 1 new photo MUST keep has_motion=1 & backed_up!
+            d_mi = acc.source_root / "Mi"
+            d_mi.mkdir(parents=True, exist_ok=True)
+            f_mv = d_mi / "MVIMG_20261201_075416.jpg"
+            f_mv.write_bytes(b"mvimgpayload")
+            _os.utime(f_mv, (old_ts, old_ts))
+            db.upsert_discovered("alice", "Mi/MVIMG_20261201_075416.jpg", "photo", f_mv.stat().st_size, old_ts, has_motion=True)
+            db.conn.execute("UPDATE items SET status='backed_up' WHERE rel_path='Mi/MVIMG_20261201_075416.jpg'")
+            f_new = d_mi / "IMG_20261224_100000.jpg"
+            f_new.write_bytes(b"newphoto")
+            _os.utime(f_new, (old_ts, old_ts))
+            db.commit()
+
+            class FakeET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def get_tags(self, paths, tags=None, params=None):
+                    return [{"SourceFile": p} for p in paths]
+
+            with patch("exiftool.ExifToolHelper", return_value=FakeET()):
+                scan_account(cfg, acc, db, force_rescan=False)
+
+            r_miss = db.conn.execute("SELECT status FROM items WHERE rel_path='2026/IMG_MISS.JPG'").fetchone()
+            r_mov = db.conn.execute("SELECT item_type, status FROM items WHERE rel_path='2026/IMG_ORPHAN.MOV'").fetchone()
+            r_mv = db.conn.execute("SELECT has_motion, status FROM items WHERE rel_path='Mi/MVIMG_20261201_075416.jpg'").fetchone()
+            self.assertEqual(r_miss["status"], "pending")
+            self.assertIsNotNone(r_mov)
+            self.assertEqual(r_mov["item_type"], "video")
+            self.assertEqual(r_mov["status"], "pending")
+            self.assertEqual(r_mv["has_motion"], 1)
+            self.assertEqual(r_mv["status"], "backed_up")
+            db.close()
+
+    def test_r4_p0_8_and_9_classic_bursts_solo_keeper_dedup_unknown_quota_and_favorites(self) -> None:
+        # 1) Classic burst suffixes stay distinct while flat hash is still stripped
+        self.assertNotEqual(extract_canonical_stem("IMG_3010_BURST001.HEIC"), extract_canonical_stem("IMG_3010_BURST002.HEIC"))
+        self.assertNotEqual(extract_canonical_stem("IMG_3010_1.HEIC"), extract_canonical_stem("IMG_3010_2.HEIC"))
+        self.assertEqual(extract_canonical_stem("iPhone_2023_09_IMG_3010_eb926f1234.heic"), "img_3010")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cloud = {
+                "account": "alice",
+                "google_email": "owner@example.com",
+                "exported_at": _fresh_iso(),
+                "items": [
+                    # Solo item sharing dedupKey dk_solo with another stem's candidate -> MUST block auto-trash!
+                    {"mediaKey": "solo_keep", "dedupKey": "dk_solo", "fileName": "IMG_1000.JPG", "timestamp": 1700000000000, "creationTimestamp": 1700000000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": False, "isOwned": True},
+                    {"mediaKey": "dup_keep", "dedupKey": "dk_y", "fileName": "IMG_2000.JPG", "timestamp": 1700001000000, "creationTimestamp": 1700001000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": False, "isOwned": True},
+                    {"mediaKey": "dup_collides_solo", "dedupKey": "dk_solo", "fileName": "IMG_2000.JPG", "timestamp": 1700001000000, "creationTimestamp": 1700001000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": True, "isOwned": True},
+                    # Live with takesUpSpace=None + free static -> MUST NOT auto-trash!
+                    {"mediaKey": "live_unk", "dedupKey": "dk_lu", "fileName": "IMG_3000.HEIC", "timestamp": 1700002000000, "creationTimestamp": 1700009000000, "resWidth": 4032, "resHeight": 3024, "size": 5000000, "isLivePhoto": True, "takesUpSpace": None, "isOwned": True},
+                    {"mediaKey": "st_free", "dedupKey": "dk_sf", "fileName": "IMG_3000.HEIC", "timestamp": 1700002000000, "creationTimestamp": 1700002000000, "resWidth": 4032, "resHeight": 3024, "size": 2000000, "isLivePhoto": False, "takesUpSpace": False, "isOwned": True},
+                    # Live + favorited static -> favorited static MUST go to manual_review_only!
+                    {"mediaKey": "live_fav", "dedupKey": "dk_lf", "fileName": "IMG_4000.HEIC", "timestamp": 1700003000000, "creationTimestamp": 1700009000000, "resWidth": 4032, "resHeight": 3024, "size": 5000000, "isLivePhoto": True, "takesUpSpace": False, "isOwned": True},
+                    {"mediaKey": "st_fav", "dedupKey": "dk_stf", "fileName": "IMG_4000.HEIC", "timestamp": 1700003000000, "creationTimestamp": 1700003000000, "resWidth": 4032, "resHeight": 3024, "size": 2000000, "isLivePhoto": False, "takesUpSpace": True, "isFavorite": True, "isOwned": True},
+                    # Live + NEWER edited static export -> MUST go to manual_review_only!
+                    {"mediaKey": "live_old", "dedupKey": "dk_lo", "fileName": "IMG_5000.HEIC", "timestamp": 1700004000000, "creationTimestamp": 1700004000000, "resWidth": 4032, "resHeight": 3024, "size": 5000000, "isLivePhoto": True, "takesUpSpace": False, "isOwned": True},
+                    {"mediaKey": "st_newer_edit", "dedupKey": "dk_sne", "fileName": "IMG_5000.HEIC", "timestamp": 1700004000000, "creationTimestamp": 1700099000000, "resWidth": 4032, "resHeight": 3024, "size": 2100000, "isLivePhoto": False, "takesUpSpace": True, "isOwned": True},
+                ],
+            }
+            inv = root / "r4_cloud.json"
+            inv.write_text(json.dumps(cloud), encoding="utf-8")
+            res = plan_cloud_cleanup("alice", inv, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["trash_media_keys"], [])
+            self.assertEqual(plan["summary"]["manual_review_only"], 4)
+
+    def test_r5_p0_1_unlock_screen_refuses_pin_when_dump_and_focus_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg)
+            typed: list[str] = []
+
+            def fake_shell(serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                if "input text" in cmd:
+                    typed.append(cmd)
+                if "dumpsys window windows" in cmd:
+                    return 0, "mCurrentFocus=Window{123 com.google.android.apps.photos/HomeActivity}", ""
+                if "dumpsys window policy" in cmd:
+                    return 0, "mIsShowing=true", ""
+                return 0, "", ""
+
+            with patch.object(adb, "_shell", side_effect=fake_shell), \
+                 patch.object(adb, "_dump_ui_xml", return_value=None), \
+                 patch("time.sleep"):
+                ok, reason = adb.unlock_screen("S1", pin="123456")
+            self.assertFalse(ok)
+            self.assertEqual(reason, "keyguard_state_unverified")
+            self.assertEqual(typed, [], "PIN MUST NEVER be typed when keyguard focus is unverified!")
+
+    def test_r5_p0_2_paused_syncthing_batch_never_deletes_staging_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            f_stage = acc.staging_dir / "IMG_88.heic"
+            f_stage.write_bytes(b"payload")
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_88.HEIC", "photo", 7, 1700000000.0)
+            disp.db.create_batch("bob-B88", "bob")
+            row_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.mark_item_staged(row_id, "bob-B88", "IMG_88.heic", 7)
+            disp.db.update_batch("bob-B88", status="pushing")
+            disp.db.set_paused(True, account="bob")
+
+            info = DeviceInfo(serial="S1", state="device", current_user_id=10, free_mb=8000, battery_temp_c=30.0, wifi_connected=True)
+            with patch.object(disp.adb, "find_target_device", return_value=("S1", "ready", "Pixel")), \
+                 patch.object(disp.adb, "get_device_info", return_value=info):
+                disp._step()
+            self.assertTrue(f_stage.exists(), "Paused Syncthing account MUST NOT delete staging files (would propagate delete to phone!)")
+            disp.db.close()
+
+    def test_r5_p0_3_scanner_partial_subdir_and_exif_error_fail_closed(self) -> None:
+        import os as _os
+        from app.scanner import scan_account
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = AccountProfile(
+                name="alice",
+                enabled=True,
+                source_root=root / "src",
+                source_subdirs=("ok_sub", "missing_sub"),
+                staging_dir=root / "staging" / "alice",
+                android_user_id=0,
+                profile_kind="primary",
+                profile_label="Owner",
+                pin_env="",
+                transport="adb",
+                device_sync_dir="/sdcard/DCIM/PixelSync_alice",
+                syncthing_folder_id="pixel-alice",
+                google_email="owner@example.com",
+            )
+            ok_dir = acc.source_root / "ok_sub"
+            ok_dir.mkdir(parents=True, exist_ok=True)
+            f_heic = ok_dir / "IMG_55.HEIC"
+            f_mov = ok_dir / "IMG_55.MOV"
+            f_heic.write_bytes(b"heicdata")
+            f_mov.write_bytes(b"movdata")
+            old_ts = 1700000000.0
+            _os.utime(f_heic, (old_ts, old_ts))
+            _os.utime(f_mov, (old_ts, old_ts))
+
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+
+            class FailingET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def get_tags(self, paths, tags=None, params=None):
+                    # HEIC fails exiftool, MOV succeeds -> MOV MUST also be deferred (not split!)
+                    out = []
+                    for p in paths:
+                        if p.endswith(".HEIC"):
+                            out.append({"SourceFile": p, "ExifTool:Error": "corrupt"})
+                        else:
+                            out.append({"SourceFile": p, "QuickTime:Duration": 2.0})
+                    return out
+
+            with patch("exiftool.ExifToolHelper", return_value=FailingET()):
+                res = scan_account(cfg, acc, db, force_rescan=False)
+            self.assertFalse(res["ok"])
+            self.assertEqual(db.get_kv("alice:last_scan_at", ""), "")
+            # MOV MUST NOT be inserted as standalone video when same-stem HEIC failed ExifTool!
+            self.assertEqual(db.count_pending("alice"), 0)
+            db.close()
+
+    def test_r5_p0_4_and_5_email_exported_at_empty_mk_dedup_and_original_quality_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Empty google_email config MUST fail closed
+            acc_no_email = _make_account(root, "alice", google_email="")
+            cfg = _make_test_config(root, (acc_no_email,))
+            db = ProgressDB(cfg.db_path)
+            inv_ok = root / "inv.json"
+            inv_ok.write_text(
+                json.dumps({"account": "alice", "google_email": "owner@example.com", "exported_at": _fresh_iso(), "items": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                import_cloud_inventory(cfg, db, acc_no_email, inv_ok, apply=False)
+
+            # 2) Missing exported_at MUST fail closed
+            inv_no_ts = root / "inv_no_ts.json"
+            inv_no_ts.write_text(json.dumps({"account": "alice", "google_email": "owner@example.com", "items": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                plan_cloud_cleanup("alice", inv_no_ts, root / "out", expected_email="owner@example.com")
+
+            # 3) Empty-mediaKey owned item protects dedupKey + Original-quality paid item NEVER replaced by non-Original free copy!
+            inv_guards = root / "inv_guards.json"
+            inv_guards.write_text(
+                json.dumps(
+                    {
+                        "account": "alice",
+                        "google_email": "owner@example.com",
+                        "exported_at": _fresh_iso(),
+                        "items": [
+                            {"mediaKey": "", "dedupKey": "dk_nomk", "fileName": "IMG_1.JPG", "isOwned": True},
+                            {"mediaKey": "k1", "dedupKey": "dk_k1", "fileName": "IMG_9000.JPG", "timestamp": 1700001000000, "creationTimestamp": 1700001000000, "resWidth": 4000, "resHeight": 3000, "size": 2000000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": False, "isOwned": True},
+                            {"mediaKey": "c1", "dedupKey": "dk_c1", "fileName": "IMG_9000.JPG", "timestamp": 1700001000000, "creationTimestamp": 1700001000000, "resWidth": 4000, "resHeight": 3000, "size": 4500000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                            {"mediaKey": "k2", "dedupKey": "dk_k2", "fileName": "IMG_9100.JPG", "timestamp": 1700002000000, "creationTimestamp": 1700002000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                            {"mediaKey": "c2", "dedupKey": "dk_nomk", "fileName": "IMG_9100.JPG", "timestamp": 1700002000000, "creationTimestamp": 1700002000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = plan_cloud_cleanup("alice", inv_guards, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["trash_media_keys"], [])
+            db.close()
+
+    def test_r6_pin_handler_scrub_ui_password_scrub_and_stale_reverify_and_quality_guards(self) -> None:
+        import io
+        import os as _os
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Child logger record MUST be scrubbed by handler-attached _PinScrubFilter!
+            _os.environ["TEST_PIN_R6"] = "918273"
+            try:
+                acc = AccountProfile(
+                    name="alice", enabled=True, source_root=root / "src", source_subdirs=(),
+                    staging_dir=root / "staging" / "alice", android_user_id=0, profile_kind="primary",
+                    profile_label="Owner", pin_env="TEST_PIN_R6", transport="adb",
+                    device_sync_dir="/sdcard/DCIM/PixelSync_alice", syncthing_folder_id="",
+                    google_email="owner@example.com",
+                )
+                cfg = _make_test_config(root, (acc,))
+                buf = io.StringIO()
+                handler = logging.StreamHandler(buf)
+                logging.getLogger().addHandler(handler)
+                try:
+                    disp = Dispatcher(cfg)
+                    logging.getLogger("adb").warning("simulated leak pin=918273")
+                    logged = buf.getvalue()
+                    self.assertNotIn("918273", logged)
+                    self.assertIn("[REDACTED_PIN]", logged)
+                    disp.db.close()
+                finally:
+                    logging.getLogger().removeHandler(handler)
+            finally:
+                _os.environ.pop("TEST_PIN_R6", None)
+
+            # 2) _dump_ui_xml scrubs password="true" node text before saving & cleans device file!
+            cfg2 = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg2)
+            xml_raw = '<hierarchy><node package="com.android.systemui" password="true" resource-id="com.android.systemui:id/pinEntry" text="918273" content-desc="918273"/></hierarchy>'
+            dump_out = root / "ui.xml"
+            rm_calls: list[str] = []
+
+            def fake_shell(serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                if cmd.startswith("rm -f"):
+                    rm_calls.append(cmd)
+                    return 0, "", ""
+                return 0, "UI hierchary dumped to: /data/local/tmp/pixel_sync_ui.xml", ""
+
+            with patch.object(adb, "_shell", side_effect=fake_shell), \
+                 patch.object(adb, "_run", return_value=subprocess.CompletedProcess(["adb"], 0, xml_raw, "")):
+                node = adb._dump_ui_xml("S1", save_to=dump_out)
+            self.assertIsNotNone(node)
+            self.assertNotIn("918273", dump_out.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(rm_calls), 2, "Device temp XML must be removed both before and after capture")
+
+            # 3) Stale inventory rejected on import + skipped_cloud self-heals when cloud copy gone + compressed Live rejected!
+            db = ProgressDB(cfg2.db_path)
+            db.upsert_discovered("alice", "2023/IMG_77.HEIC", "live_photo", 2000000, 1700000000.0, "2023/IMG_77.MOV", 3000000, 1700000000.0, has_motion=True)
+            db.conn.execute("UPDATE items SET status='skipped_cloud' WHERE rel_path='2023/IMG_77.HEIC'")
+            db.commit()
+
+            stale_inv = root / "stale.json"
+            stale_inv.write_text(json.dumps({"account": "alice", "google_email": "owner@example.com", "exported_at": "2020-01-01T00:00:00Z", "items": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                import_cloud_inventory(cfg2, db, cfg2.accounts[0], stale_inv, apply=True)
+
+            # Fresh inventory has ONLY compressed Live (isOriginalQuality=False) -> skipped_cloud MUST self-heal to pending!
+            comp_inv = root / "comp.json"
+            comp_inv.write_text(
+                json.dumps(
+                    {
+                        "account": "alice",
+                        "google_email": "owner@example.com",
+                        "exported_at": _fresh_iso(),
+                        "items": [
+                            {"mediaKey": "ml1", "dedupKey": "dl1", "fileName": "IMG_77.HEIC", "timestamp": 1700000000000, "creationTimestamp": 1700099000000, "resWidth": 4032, "resHeight": 3024, "size": 1200000, "isLivePhoto": True, "takesUpSpace": False, "isOriginalQuality": False, "isOwned": True},
+                            {"mediaKey": "ms1", "dedupKey": "ds1", "fileName": "IMG_77.HEIC", "timestamp": 1700000000000, "creationTimestamp": 1700000000000, "resWidth": 4032, "resHeight": 3024, "size": 2000000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            imp = import_cloud_inventory(cfg2, db, cfg2.accounts[0], comp_inv, apply=True)
+            self.assertEqual(imp["requeued_from_skipped"], 1)
+            self.assertEqual(db.conn.execute("SELECT status FROM items WHERE rel_path='2023/IMG_77.HEIC'").fetchone()["status"], "pending")
+
+            # Compressed Live + Original static MUST NOT enter replace_static_with_live!
+            plan_res = plan_cloud_cleanup("alice", comp_inv, root / "out", expected_email="owner@example.com")
+            plan_obj = json.loads(Path(plan_res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan_obj["trash_media_keys"], [])
+            db.close()
+
+    def test_r7_p0_1_syncthing_slow_delete_settlement_absorbs_60s_propagation(self) -> None:
+        import time as _t
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            f1 = acc.staging_dir / "IMG_1.heic"
+            f2 = acc.staging_dir / "IMG_2.heic"
+            f1.write_bytes(b"a")
+            f2.write_bytes(b"b")
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_1.HEIC", "photo", 1, 1700000000.0)
+            disp.db.upsert_discovered("bob", "2023/IMG_2.HEIC", "photo", 1, 1700000000.0)
+            disp.db.create_batch("bob-B71", "bob")
+            ids = [r["id"] for r in disp.db.conn.execute("SELECT id FROM items ORDER BY id").fetchall()]
+            disp.db.mark_item_staged(ids[0], "bob-B71", "IMG_1.heic", 1)
+            disp.db.mark_item_staged(ids[1], "bob-B71", "IMG_2.heic", 1)
+            disp.db.mark_batch_items_on_device_by_output("bob-B71", ["IMG_1.heic", "IMG_2.heic"])
+            disp.db.update_batch("bob-B71", status="on_device", item_count=2, pushed_at=_t.time() - 3600, last_freeup_at=_t.time() - 3600)
+
+            # Simulate Syncthing-Fork reverse-delete taking 5 polls (~50s): f1 clears at poll 2, f2 clears at poll 5!
+            poll_count = {"n": 0}
+            fake_clock = {"t": 1000.0}
+
+            def fake_sleep(sec: float) -> None:
+                fake_clock["t"] += sec
+
+            def fake_remaining(_serial: str, _acc: AccountProfile):
+                poll_count["n"] += 1
+                if poll_count["n"] == 1:
+                    return {"IMG_1.heic", "IMG_2.heic"}  # initial check before freeup
+                if poll_count["n"] <= 2:
+                    return {"IMG_1.heic", "IMG_2.heic"}
+                if poll_count["n"] <= 5:
+                    return {"IMG_2.heic"}  # partial propagation after 20-50s
+                return set()  # fully propagated at ~60s!
+
+            info = DeviceInfo(serial="S1", state="device", current_user_id=10, battery_temp_c=30.0, wifi_connected=True)
+            with patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "freed_ok", "detail": "ok"}), \
+                 patch.object(disp.adb, "nudge_syncthing_foreground"), \
+                 patch.object(disp.adb, "stop_syncthing_app"), \
+                 patch.object(disp.syncthing, "trigger_scan", return_value=True), \
+                 patch.object(disp, "_get_remaining_output_names", side_effect=fake_remaining), \
+                 patch("time.sleep", side_effect=fake_sleep), \
+                 patch("time.monotonic", side_effect=lambda: fake_clock["t"]):
+                disp._monitor_on_device_batch("S1", info, acc, disp.db.get_active_batch())
+
+            b = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='bob-B71'").fetchone()
+            self.assertEqual(b["status"], "completed", "60s Syncthing delete propagation MUST settle cleanly without deadlocking in stuck!")
+            statuses = [r["status"] for r in disp.db.conn.execute("SELECT status FROM items ORDER BY id").fetchall()]
+            self.assertEqual(statuses, ["backed_up", "backed_up"])
+            disp.db.close()
+
+    def test_r7_p0_2_abandon_batch_vs_mark_item_staged_and_update_batch_cas(self) -> None:
+        from app.db import BatchNotActiveError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = ProgressDB(root / "progress.db")
+            db.upsert_discovered("alice", "2023/IMG_1.HEIC", "photo", 100, 1700000000.0)
+            db.upsert_discovered("alice", "2023/IMG_2.HEIC", "photo", 100, 1700000000.0)
+            db.commit()
+            ids = [r["id"] for r in db.conn.execute("SELECT id FROM items ORDER BY id").fetchall()]
+            db.create_batch("alice-B72", "alice")
+            db.mark_item_staged(ids[0], "alice-B72", "IMG_1.heic", 100)
+
+            # Concurrent operator abandons batch while item 2 is mid-stage!
+            res = db.abandon_batch("alice-B72", reason="operator_cancel")
+            self.assertEqual(res["batches_abandoned"], 1)
+            self.assertEqual(res["items_released"], 1)
+
+            # 1) Late mark_item_staged MUST fail with BatchNotActiveError and keep item 2 pending!
+            with self.assertRaises(BatchNotActiveError):
+                db.mark_item_staged(ids[1], "alice-B72", "IMG_2.heic", 100)
+            st2 = db.conn.execute("SELECT status, batch_id FROM items WHERE id=?", (ids[1],)).fetchone()
+            self.assertEqual(st2["status"], "pending")
+            self.assertIsNone(st2["batch_id"])
+
+            # 2) Late update_batch MUST NOT revive abandoned batch!
+            with self.assertRaises(BatchNotActiveError):
+                db.update_batch("alice-B72", status="staged", item_count=1)
+            self.assertEqual(db.conn.execute("SELECT status FROM batches WHERE batch_id='alice-B72'").fetchone()["status"], "abandoned")
+
+            # 3) Invalid status value MUST be rejected!
+            db.create_batch("alice-B73", "alice")
+            with self.assertRaises(ValueError):
+                db.update_batch("alice-B73", status="bogus_state")
+            db.close()
+
+    def test_r7_p1_traceback_pin_scrub_paired_video_traversal_and_backed_up_mov_guard(self) -> None:
+        import io
+        import os as _os
+        from app.muxer_wrap import stage_item
+        from app.scanner import scan_account
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) PIN inside log.exception traceback MUST be scrubbed!
+            _os.environ["TEST_PIN_R7"] = "654321"
+            try:
+                acc = AccountProfile(
+                    name="alice", enabled=True, source_root=root / "src", source_subdirs=(),
+                    staging_dir=root / "staging" / "alice", android_user_id=0, profile_kind="primary",
+                    profile_label="Owner", pin_env="TEST_PIN_R7", transport="adb",
+                    device_sync_dir="/sdcard/DCIM/PixelSync_alice", syncthing_folder_id="",
+                    google_email="owner@example.com",
+                )
+                cfg = _make_test_config(root, (acc,))
+                buf = io.StringIO()
+                handler = logging.StreamHandler(buf)
+                logging.getLogger().addHandler(handler)
+                try:
+                    disp = Dispatcher(cfg)
+                    try:
+                        raise RuntimeError("boom with secret 654321 inside exc")
+                    except RuntimeError:
+                        logging.getLogger("dispatcher").exception("wrapper error")
+                    logged = buf.getvalue()
+                    self.assertNotIn("654321", logged)
+                    self.assertIn("[REDACTED_PIN]", logged)
+                    disp.db.close()
+                finally:
+                    logging.getLogger().removeHandler(handler)
+            finally:
+                _os.environ.pop("TEST_PIN_R7", None)
+
+            # 2) paired_video_rel path traversal rejected in stage_item
+            src_dir = root / "src2"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "IMG_1.HEIC").write_bytes(b"heic")
+            with self.assertRaises(ValueError):
+                stage_item(
+                    et=None,  # type: ignore[arg-type]
+                    source_root=src_dir,
+                    work_dir=root / "work",
+                    staging_dir=root / "st",
+                    item_type="live_photo",
+                    rel_path="IMG_1.HEIC",
+                    paired_video_rel="../../etc/passwd",
+                )
+
+            # 3) Backed-up live_photo whose MOV is later deleted from NAS MUST NOT downgrade to static photo/pending!
+            acc2 = _make_account(root, "alice", uid=0, transport="adb")
+            d1 = acc2.source_root / "2026"
+            d1.mkdir(parents=True, exist_ok=True)
+            f_heic = d1 / "IMG_KEEP.HEIC"
+            f_heic.write_bytes(b"heicdata123")
+            old_ts = 1700000000.0
+            _os.utime(f_heic, (old_ts, old_ts))
+            cfg2 = _make_test_config(root, (acc2,))
+            db = ProgressDB(cfg2.db_path)
+            db.upsert_discovered("alice", "2026/IMG_KEEP.HEIC", "live_photo", f_heic.stat().st_size, old_ts, "2026/IMG_KEEP.MOV", 500, old_ts, has_motion=True)
+            db.conn.execute("UPDATE items SET status='backed_up' WHERE rel_path='2026/IMG_KEEP.HEIC'")
+            db.commit()
+
+            class FakeET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def get_tags(self, paths, tags=None, params=None):
+                    return [{"SourceFile": p} for p in paths]
+
+            with patch("exiftool.ExifToolHelper", return_value=FakeET()):
+                scan_account(cfg2, acc2, db, force_rescan=False)
+            row = db.conn.execute("SELECT item_type, status, has_motion FROM items WHERE rel_path='2026/IMG_KEEP.HEIC'").fetchone()
+            self.assertEqual(row["item_type"], "live_photo")
+            self.assertEqual(row["status"], "backed_up")
+            self.assertEqual(row["has_motion"], 1)
+            db.close()
+
+    def test_r8_p0_1_edited_backed_up_live_photo_after_mov_removed_requeues(self) -> None:
+        import os as _os
+        from app.scanner import scan_account
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            d1 = acc.source_root / "2026"
+            d1.mkdir(parents=True, exist_ok=True)
+            f_heic = d1 / "IMG_EDIT.HEIC"
+            f_heic.write_bytes(b"edited_larger_heic_payload")
+            old_ts = 1700000000.0
+            _os.utime(f_heic, (old_ts, old_ts))
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+            # Previously backed up as live_photo with smaller original size and a paired MOV now deleted from NAS
+            db.upsert_discovered("alice", "2026/IMG_EDIT.HEIC", "live_photo", 10, old_ts, "2026/IMG_EDIT.MOV", 500, old_ts, has_motion=True)
+            db.conn.execute("UPDATE items SET status='backed_up' WHERE rel_path='2026/IMG_EDIT.HEIC'")
+            db.commit()
+
+            class FakeET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def get_tags(self, paths, tags=None, params=None):
+                    return [{"SourceFile": p} for p in paths]
+
+            with patch("exiftool.ExifToolHelper", return_value=FakeET()):
+                scan_account(cfg, acc, db, force_rescan=False)
+            row = db.conn.execute("SELECT item_type, status, paired_video_rel, size FROM items WHERE rel_path='2026/IMG_EDIT.HEIC'").fetchone()
+            self.assertEqual(row["status"], "pending", "Edited backed-up image after MOV deletion MUST requeue!")
+            self.assertEqual(row["item_type"], "photo")
+            self.assertIsNone(row["paired_video_rel"])
+            self.assertEqual(row["size"], len(b"edited_larger_heic_payload"))
+            db.close()
+
+    def test_r8_p0_2_syncthing_per_file_index_verification(self) -> None:
+        from app.syncthing_client import SyncthingClient
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root, "bob", uid=10, transport="syncthing"),))
+            st = SyncthingClient(cfg)
+
+            # Case 1: localFiles=10 >= 1 (stale count), but /rest/db/file says IMG_NEW.heic is NOT indexed -> delivered=False!
+            def fake_get_unindexed(path: str):
+                if path == "/rest/config/folders":
+                    return [{"id": "pixel-bob", "devices": [{"deviceID": "ME"}, {"deviceID": "P1"}]}]
+                if path.startswith("/rest/db/status"):
+                    return {"state": "idle", "localFiles": 10}
+                if path.startswith("/rest/db/file"):
+                    return {"local": {}, "global": {}}
+                if path == "/rest/system/status":
+                    return {"myID": "ME"}
+                if path == "/rest/system/connections":
+                    return {"connections": {"P1": {"connected": True}}}
+                if path.startswith("/rest/db/completion"):
+                    return {"completion": 100.0, "needItems": 0, "needBytes": 0, "globalItems": 10}
+                return None
+
+            with patch.object(st, "_get_json", side_effect=fake_get_unindexed):
+                res1 = st.get_folder_completion("pixel-bob", expected_files=1, expected_filenames=["IMG_NEW.heic"])
+            self.assertFalse(res1["files_verified"])
+            self.assertFalse(res1["delivered"])
+
+            # Case 2: /rest/db/file confirms IMG_NEW.heic is indexed locally & matches global version -> delivered=True!
+            def fake_get_indexed(path: str):
+                if path.startswith("/rest/db/file"):
+                    return {
+                        "local": {"name": "IMG_NEW.heic", "size": 1234, "deleted": False, "invalid": False, "version": ["ME:1"]},
+                        "global": {"name": "IMG_NEW.heic", "size": 1234, "deleted": False, "invalid": False, "version": ["ME:1"]},
+                    }
+                return fake_get_unindexed(path)
+
+            with patch.object(st, "_get_json", side_effect=fake_get_indexed):
+                res2 = st.get_folder_completion("pixel-bob", expected_files=1, expected_filenames=["IMG_NEW.heic"])
+            self.assertTrue(res2["files_verified"])
+            self.assertTrue(res2["delivered"])
+
+    def test_r8_p0_3_two_phase_publish_prevents_staging_orphan_on_db_fail(self) -> None:
+        from app.db import BatchNotActiveError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            d1 = acc.source_root / "2026"
+            d1.mkdir(parents=True, exist_ok=True)
+            f1 = d1 / "IMG_1.JPG"
+            f1.write_bytes(b"jpegdata")
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2026/IMG_1.JPG", "photo", 8, 1700000000.0)
+            disp.db.commit()
+
+            class DummyET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            with patch("exiftool.ExifToolHelper", return_value=DummyET()), \
+                 patch.object(disp.db, "mark_item_staged", side_effect=BatchNotActiveError("abandoned")):
+                bid = disp.prepare_batch(acc, 1024 * 1024, 10)
+            self.assertIsNone(bid)
+            # Zero visible files AND zero leftover .tmp files in Syncthing staging dir!
+            visible = [p.name for p in acc.staging_dir.iterdir() if not p.name.startswith(".")]
+            tmps = [p.name for p in acc.staging_dir.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(visible, [])
+            self.assertEqual(tmps, [])
+            disp.db.close()
+
+    def test_r8_p0_4_pin_via_stdin_strips_env_and_freeup_checks_google_email(self) -> None:
+        import os as _os
+        import xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _os.environ["TEST_PIN_R8"] = "847291"
+            try:
+                acc = AccountProfile(
+                    name="alice", enabled=True, source_root=root / "src", source_subdirs=(),
+                    staging_dir=root / "staging" / "alice", android_user_id=0, profile_kind="primary",
+                    profile_label="Owner", pin_env="TEST_PIN_R8", transport="adb",
+                    device_sync_dir="/sdcard/DCIM/PixelSync_alice", syncthing_folder_id="",
+                    google_email="right.owner@example.com",
+                )
+                cfg = _make_test_config(root, (acc,))
+                adb = AdbController(cfg)
+
+                # 1) _base_env MUST strip configured pin_env!
+                self.assertNotIn("TEST_PIN_R8", adb._base_env())
+
+                # 2) unlock_screen MUST pass PIN via stdin_text, NEVER in argv!
+                seen_runs: list[tuple[list[str], str | None]] = []
+
+                def fake_run(args, timeout=30, serial=None, redact_on_error=False, stdin_text=None):
+                    seen_runs.append((list(args), stdin_text))
+                    return subprocess.CompletedProcess(["adb", *args], 0, "", "")
+
+                lock_states = iter([True, True, True, True, False, False])
+                pin_xml = ET.fromstring('<hierarchy><node package="com.android.systemui" resource-id="com.android.systemui:id/pinEntry"/></hierarchy>')
+                with patch.object(adb, "_run", side_effect=fake_run), \
+                     patch.object(adb, "_is_keyguard_locked", side_effect=lambda _s: next(lock_states)), \
+                     patch.object(adb, "_dump_ui_xml", return_value=pin_xml), \
+                     patch("time.sleep"):
+                    ok, reason = adb.unlock_screen("S1", pin="847291")
+                self.assertTrue(ok)
+                self.assertEqual(reason, "pin_unlocked")
+                for argv, _ in seen_runs:
+                    self.assertNotIn("847291", " ".join(argv), "PIN MUST NEVER appear in adb argv!")
+                self.assertTrue(any(st and "847291" in st for _, st in seen_runs), "PIN must be sent via adb shell stdin!")
+
+                # 3) trigger_native_free_up_space MUST reject wrong Google account email!
+                avatar_xml = ET.fromstring('<hierarchy><node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/account_particle_disc" bounds="[900,100][1000,200]"/></hierarchy>')
+                wrong_menu_xml = ET.fromstring('<hierarchy><node package="com.google.android.apps.photos" text="wrong.user@example.com"/><node text="Free up space" bounds="[100,400][500,500]"/></hierarchy>')
+                with patch.object(adb, "ensure_profile_active", return_value=(True, "ok")), \
+                     patch.object(adb, "_ensure_photos_ready", return_value=avatar_xml), \
+                     patch.object(adb, "_dump_ui_xml", return_value=wrong_menu_xml), \
+                     patch.object(adb, "_shell", return_value=(0, "", "")), \
+                     patch("time.sleep"):
+                    res = adb.trigger_native_free_up_space("S1", acc)
+                self.assertEqual(res["outcome"], "account_mismatch")
+            finally:
+                _os.environ.pop("TEST_PIN_R8", None)
+
+    def test_r8_p1_sql_hard_max_bytes_no_hol_blocking_and_non_owned_dedup_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = ProgressDB(root / "progress.db")
+            # Insert 20 old oversized items (5GB each) + 1 newer small item (1MB)
+            for i in range(20):
+                db.upsert_discovered("alice", f"old/BIG_{i:02d}.MP4", "video", 5 * 1024**3, 1600000000.0 + i)
+            db.upsert_discovered("alice", "new/SMALL.JPG", "photo", 1024 * 1024, 1700000000.0)
+            db.commit()
+            chosen = db.select_pending_items("alice", max_bytes=2 * 1024**3, max_files=5, hard_max_bytes=2 * 1024**3)
+            self.assertEqual([r["rel_path"] for r in chosen], ["new/SMALL.JPG"])
+            db.close()
+
+            # Non-owned (partner-shared) item dedupKey protects owned duplicate from collateral trash!
+            inv = root / "non_owned.json"
+            inv.write_text(
+                json.dumps(
+                    {
+                        "account": "alice",
+                        "google_email": "owner@example.com",
+                        "exported_at": _fresh_iso(),
+                        "items": [
+                            {"mediaKey": "partner1", "dedupKey": "dk_shared", "fileName": "IMG_9.JPG", "isOwned": False},
+                            {"mediaKey": "own_keep", "dedupKey": "dk_keep", "fileName": "IMG_9.JPG", "timestamp": 1700000000000, "creationTimestamp": 1700000000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                            {"mediaKey": "own_paid", "dedupKey": "dk_shared", "fileName": "IMG_9.JPG", "timestamp": 1700000000000, "creationTimestamp": 1700000000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = plan_cloud_cleanup("alice", inv, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["trash_media_keys"], [])
+
+    def test_r9_p0_1_stale_mark_item_failed_cannot_clobber_new_batch_or_released_item(self) -> None:
+        from app.db import BatchNotActiveError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = ProgressDB(root / "progress.db")
+            db.upsert_discovered("alice", "2023/IMG_1.HEIC", "photo", 100, 1700000000.0)
+            db.commit()
+            item_id = db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            db.create_batch("alice-BA", "alice")
+            db.mark_item_staged(item_id, "alice-BA", "IMG_1.heic", 100)
+            db.abandon_batch("alice-BA", reason="manual")
+
+            # 1) Stale worker from abandoned batch A MUST NOT mark released pending item failed!
+            with self.assertRaises(BatchNotActiveError):
+                db.mark_item_failed(item_id, "stale_err", batch_id="alice-BA")
+            row1 = db.conn.execute("SELECT status, batch_id FROM items WHERE id=?", (item_id,)).fetchone()
+            self.assertEqual(row1["status"], "pending")
+            self.assertIsNone(row1["batch_id"])
+
+            # 2) New batch B stages item -> stale worker from A (or no-batch_id call) MUST NOT clobber B!
+            db.create_batch("alice-BB", "alice")
+            db.mark_item_staged(item_id, "alice-BB", "IMG_1.heic", 100)
+            with self.assertRaises(BatchNotActiveError):
+                db.mark_item_failed(item_id, "stale_err", batch_id="alice-BA")
+            self.assertEqual(db.mark_item_failed(item_id, "no_batch_err"), 0)
+            row2 = db.conn.execute("SELECT status, batch_id FROM items WHERE id=?", (item_id,)).fetchone()
+            self.assertEqual(row2["status"], "staged")
+            self.assertEqual(row2["batch_id"], "alice-BB")
+            db.close()
+
+    def test_r9_p0_2_scanner_empty_placeholder_dir_fails_closed_when_library_exists(self) -> None:
+        from app.scanner import scan_account
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            # Simulate broken mountpoint with leftover empty Camera/ dir & readme.txt (0 real media files!)
+            (acc.source_root / "Camera").mkdir(parents=True, exist_ok=True)
+            (acc.source_root / "readme.txt").write_text("placeholder", encoding="utf-8")
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+            db.upsert_discovered("alice", "Camera/IMG_EXISTING.JPG", "photo", 1234, 1700000000.0)
+            db.commit()
+
+            class FakeET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            with patch("exiftool.ExifToolHelper", return_value=FakeET()):
+                res = scan_account(cfg, acc, db, force_rescan=False)
+            self.assertFalse(res["ok"], "0 media files despite existing DB library MUST fail closed!")
+            self.assertEqual(db.get_kv("alice:last_scan_at", ""), "")
+            db.close()
+
+    def test_r9_p1_keyguard_deviceLocked_true_and_reclaim_upload_order_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg)
+
+            # Android 10 dumpsys trust outputs deviceLocked=true (not 1) -> MUST report locked!
+            def fake_shell(_serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                if "dumpsys trust" in cmd:
+                    return 0, "deviceLocked=true", ""
+                return 0, "", ""
+
+            with patch.object(adb, "_shell", side_effect=fake_shell):
+                self.assertTrue(adb._is_keyguard_locked("S1"))
+
+            # Paid newer external edit uploaded AFTER zero-quota Pixel copy MUST go to manual_review_only!
+            inv = root / "reclaim_edit.json"
+            inv.write_text(
+                json.dumps(
+                    {
+                        "account": "alice",
+                        "google_email": "owner@example.com",
+                        "exported_at": _fresh_iso(),
+                        "items": [
+                            {"mediaKey": "free_orig", "dedupKey": "dk_f1", "fileName": "IMG_80.JPG", "timestamp": 1700000000000, "creationTimestamp": 1700001000000, "resWidth": 4000, "resHeight": 3000, "size": 3000000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                            {"mediaKey": "paid_edit", "dedupKey": "dk_p1", "fileName": "IMG_80.JPG", "timestamp": 1700000000000, "creationTimestamp": 1700099000000, "resWidth": 4000, "resHeight": 3000, "size": 3100000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = plan_cloud_cleanup("alice", inv, root / "out", expected_email="owner@example.com")
+            plan = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["trash_media_keys"], [])
+            self.assertEqual(plan["summary"]["manual_review_only"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

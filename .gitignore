@@ -1,0 +1,9 @@
+.secrets.env
+.syncthing-gui-creds
+syncthing-config/
+data/
+staging/
+work/
+__pycache__/
+*.pyc
+.DS_Store
