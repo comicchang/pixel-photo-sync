@@ -1179,16 +1179,20 @@ class TestRedTeamRegressions(unittest.TestCase):
 
             def fake_shell(serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
                 shell_calls.append(cmd)
+                if cmd.startswith("sha256sum /data/local/tmp/mediastore_io.jar"):
+                    return 0, "0" * 64 + "  /data/local/tmp/mediastore_io.jar", ""
                 if cmd.startswith("stat -c %s"):
                     return 0, str(local_file.stat().st_size), ""
-                if cmd.startswith("content query --user 10") and "is_pending=1" in cmd:
+                if cmd.startswith("content query --user 10") and "includePending=1" in cmd:
                     return 0, "Row: 0 _id=420", ""
+                if "MediaStoreIO write 10" in cmd:
+                    return 0, f"OK {local_file.stat().st_size}", ""
                 if cmd.startswith("content query --user 10") and "images/media" in cmd and "is_pending=0" in cmd:
                     return 0, f"Row: 0 _id=420, _display_name=IMG_10.heic, _size={local_file.stat().st_size}, is_pending=0", ""
                 if cmd.startswith("content query --user 10") and "video/media" in cmd:
                     return 0, "No result found.", ""
-                if cmd.startswith("content read --user 10") and "sha256sum" in cmd:
-                    return 0, f"{expected_sha}  -", ""
+                if "MediaStoreIO sha256 10" in cmd:
+                    return 0, expected_sha, ""
                 return 0, "", ""
 
             with patch.object(adb, "_shell", side_effect=fake_shell), \
@@ -1200,8 +1204,10 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(listed, {"IMG_10.heic"})
             self.assertEqual(mismatched, [])
             self.assertTrue(any("content insert --user 10" in c and "is_pending:i:1" in c for c in shell_calls))
-            self.assertTrue(any("content write --user 10 --uri content://media/external/images/media/420" in c for c in shell_calls))
+            self.assertTrue(any("includePending=1" in c for c in shell_calls))
+            self.assertTrue(any("MediaStoreIO write 10 content://media/external/images/media/420" in c for c in shell_calls))
             self.assertTrue(any("content update --user 10 --uri content://media/external/images/media/420" in c and "is_pending:i:0" in c for c in shell_calls))
+            self.assertTrue(any("MediaStoreIO sha256 10 content://media/external/images/media/420" in c for c in shell_calls))
             self.assertTrue(any("rm -f /data/local/tmp/.pixel_sync_xfer_" in c for c in shell_calls))
 
     def test_r8_p0_3_two_phase_publish_prevents_staging_orphan_on_db_fail(self) -> None:

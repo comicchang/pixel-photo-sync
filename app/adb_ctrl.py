@@ -21,6 +21,8 @@ BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 USER_INFO_RE = re.compile(r"UserInfo\{(\d+):([^:]+):([0-9a-fA-F]+)\}(.*)")
 MEDIASTORE_IMAGE_URI = "content://media/external/images/media"
 MEDIASTORE_VIDEO_URI = "content://media/external/video/media"
+MEDIASTORE_HELPER_LOCAL = Path(__file__).resolve().parent / "assets" / "mediastore_io.jar"
+MEDIASTORE_HELPER_REMOTE = "/data/local/tmp/mediastore_io.jar"
 SAFE_MEDIASTORE_VAL_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -100,6 +102,8 @@ class DeviceInfo:
 class AdbController:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
+        self._screen_sizes: dict[str, tuple[int, int]] = {}
+        self._helper_ready: set[str] = set()
 
     def _base_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -455,6 +459,21 @@ class AdbController:
             raise RuntimeError(f"list device files in {sync_dir} failed: {err}")
         return {line.strip() for line in out.splitlines() if line.strip()}
 
+    def _ensure_mediastore_helper(self, serial: str) -> None:
+        if serial in self._helper_ready:
+            return
+        if not MEDIASTORE_HELPER_LOCAL.is_file():
+            raise RuntimeError(f"Missing MediaStoreIO helper jar: {MEDIASTORE_HELPER_LOCAL}")
+        expected_sha = sha256_file(MEDIASTORE_HELPER_LOCAL)
+        rc, out, _ = self._shell(serial, f"sha256sum {shlex.quote(MEDIASTORE_HELPER_REMOTE)} 2>/dev/null", timeout=15)
+        got_sha = out.split()[0].lower() if rc == 0 and out.split() else ""
+        if got_sha != expected_sha.lower():
+            res = self._run(["push", str(MEDIASTORE_HELPER_LOCAL), MEDIASTORE_HELPER_REMOTE], timeout=30, serial=serial)
+            if res.returncode != 0:
+                raise RuntimeError(f"Failed pushing mediastore_io.jar: {res.stderr.strip() or res.stdout.strip()}")
+            self._shell(serial, f"chmod 644 {shlex.quote(MEDIASTORE_HELPER_REMOTE)}", timeout=10)
+        self._helper_ready.add(serial)
+
     def _push_file_mediastore(
         self,
         serial: str,
@@ -468,11 +487,14 @@ class AdbController:
         Rootless Android 10+ multi-user media delivery via MediaStore ContentProvider:
         1) Bulk USB `adb push` into `/data/local/tmp/.pixel_sync_xfer_<pid>.tmp` + byte-size verify.
         2) `content insert --user <uid> ... is_pending=1` into target user's DCIM/PixelSync_<acc>/.
-        3) Binary-clean on-device `content write --user <uid> --uri <uri>/<id> < <tmp>` (zero PTY corruption).
+        3) Binary-clean on-device MediaStoreIO `write` via `IContentProvider.openFile("com.android.shell", ...)`
+           (fixes AOSP Android 10 Content.java callingPackage=null bug).
         4) Atomic publish `content update --user <uid> --uri <uri>/<id> --bind is_pending:i:0`.
         """
+        self._ensure_mediastore_helper(serial)
         rel_path = _mediastore_relative_path(sync_dir)
         collection_uri, mime_type = _mediastore_collection_and_mime(remote_name)
+        pending_uri = f"{collection_uri}?includePending=1"
         safe_rel = _sql_quote_mediastore(rel_path)
         safe_name = _sql_quote_mediastore(remote_name)
         local_size = local_path.stat().st_size
@@ -483,7 +505,7 @@ class AdbController:
         where_pending = f"relative_path='{safe_rel}' AND _display_name='{safe_name}' AND is_pending=1"
         self._shell(
             serial,
-            f"content delete --user {android_user_id} --uri {shlex.quote(collection_uri)} --where {shlex.quote(where_pending)}",
+            f"content delete --user {android_user_id} --uri {shlex.quote(pending_uri)} --where {shlex.quote(where_pending)}",
             timeout=20,
         )
         if replace_existing:
@@ -523,7 +545,7 @@ class AdbController:
             rows = self._mediastore_query(
                 serial,
                 android_user_id,
-                collection_uri,
+                pending_uri,
                 f"relative_path='{safe_rel}' AND _display_name='{safe_name}' AND is_pending=1",
                 projection="_id",
             )
@@ -535,16 +557,19 @@ class AdbController:
 
             rc_w, out_w, err_w = self._shell(
                 serial,
-                f"content write --user {android_user_id} --uri {shlex.quote(item_uri)} < {shlex.quote(tmp_remote)}",
+                f"CLASSPATH={shlex.quote(MEDIASTORE_HELPER_REMOTE)} app_process /system/bin MediaStoreIO "
+                f"write {android_user_id} {shlex.quote(item_uri)} {shlex.quote(tmp_remote)}",
                 timeout=300,
             )
-            if rc_w != 0 or "Error" in f"{out_w}\n{err_w}" or "Exception" in f"{out_w}\n{err_w}":
-                raise RuntimeError(f"MediaStore write failed for {remote_name} ({item_uri}): {err_w or out_w}")
+            if rc_w != 0 or out_w.strip() != f"OK {local_size}":
+                raise RuntimeError(
+                    f"MediaStoreIO write failed for {remote_name} ({item_uri}): rc={rc_w} out={out_w!r} err={err_w!r}"
+                )
 
             rc_u, out_u, err_u = self._shell(
                 serial,
                 f"content update --user {android_user_id} --uri {shlex.quote(item_uri)} "
-                f"--bind is_pending:i:0 --bind date_modified:l:{local_mtime}",
+                f"--bind is_pending:i:0 --bind _size:l:{local_size} --bind date_modified:l:{local_mtime}",
                 timeout=30,
             )
             if rc_u != 0 or "Error" in f"{out_u}\n{err_u}" or "Exception" in f"{out_u}\n{err_u}":
@@ -637,6 +662,11 @@ class AdbController:
         if not expected_hashes:
             return None
         if android_user_id != 0:
+            try:
+                self._ensure_mediastore_helper(serial)
+            except Exception as exc:
+                log.error("MediaStoreIO helper unavailable during SHA-256 verification (uid=%d): %s", android_user_id, exc)
+                return None
             mapping = self._mediastore_list_published_map(serial, sync_dir, android_user_id)
             if mapping is None:
                 log.error("MediaStore listing failed during SHA-256 verification (uid=%d); refusing fail-open pass", android_user_id)
@@ -650,13 +680,14 @@ class AdbController:
                 uri, rid = entry
                 rc, out, err = self._shell(
                     serial,
-                    f"content read --user {android_user_id} --uri {shlex.quote(f'{uri}/{rid}')} | sha256sum",
+                    f"CLASSPATH={shlex.quote(MEDIASTORE_HELPER_REMOTE)} app_process /system/bin MediaStoreIO "
+                    f"sha256 {android_user_id} {shlex.quote(f'{uri}/{rid}')}",
                     timeout=180,
                 )
-                digest = out.split()[0].lower() if out.split() else ""
+                digest = out.strip().splitlines()[-1].strip().lower() if out.strip() else ""
                 if rc != 0 or not SHA256_HEX_RE.fullmatch(digest):
                     log.error(
-                        "MediaStore content read | sha256sum failed for %s (uid=%d rc=%d err=%s); refusing fail-open pass",
+                        "MediaStoreIO sha256 failed for %s (uid=%d rc=%d err=%s); refusing fail-open pass",
                         name,
                         android_user_id,
                         rc,
@@ -691,22 +722,18 @@ class AdbController:
         return mismatched
 
     def register_media_batch(self, serial: str, sync_dir: str, remote_names: list[str], android_user_id: int = 0) -> None:
-        user_flag = f"--user {android_user_id} "
-        if android_user_id == 0:
-            for i in range(0, len(remote_names), 20):
-                chunk = remote_names[i : i + 20]
-                # Use ';' instead of '&&' so a single broadcast error never short-circuits remaining files
-                cmds = [
-                    f"am broadcast {user_flag}-a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {shlex.quote('file://' + sync_dir + '/' + n)} >/dev/null"
-                    for n in chunk
-                ]
-                self._shell(serial, "; ".join(cmds), timeout=120)
-
-        self._shell(
-            serial,
-            f"content call {user_flag}--method scan_volume --uri content://media --arg external_primary >/dev/null 2>&1 || true",
-            timeout=60,
-        )
+        if android_user_id != 0:
+            # MediaStore is_pending=0 already publishes and indexes files for secondary/work users
+            return
+        for name in remote_names:
+            try:
+                self._shell(
+                    serial,
+                    f"am broadcast --user 0 -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {shlex.quote('file://' + sync_dir + '/' + name)} >/dev/null",
+                    timeout=25,
+                )
+            except RuntimeError as exc:
+                log.warning("MEDIA_SCANNER_SCAN_FILE timed out for %s (non-fatal; MediaProvider scans asynchronously): %s", name, exc)
 
     def _launch_app(self, serial: str, pkg: str, android_user_id: int = 0) -> bool:
         """
@@ -737,15 +764,41 @@ class AdbController:
         rc_m, _, _ = self._shell(serial, f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
         return rc_m == 0
 
+    def _get_screen_size(self, serial: str) -> tuple[int, int]:
+        if serial in self._screen_sizes:
+            return self._screen_sizes[serial]
+        rc, out, _ = self._shell(serial, "wm size", timeout=10)
+        m = re.search(r"(\d+)x(\d+)", out)
+        if rc == 0 and m:
+            sz = (int(m.group(1)), int(m.group(2)))
+            self._screen_sizes[serial] = sz
+            return sz
+        return (1080, 1920)
+
+    def _apply_low_heat_display(self, serial: str, android_user_id: int | None = None) -> None:
+        """Keep screen at minimum backlight (1) with auto-brightness/AOD/stay-awake disabled to minimize heat."""
+        uflag = f"--user {android_user_id} " if android_user_id is not None else ""
+        self._shell(
+            serial,
+            f"settings put global stay_on_while_plugged_in 0 2>/dev/null; "
+            f"settings {uflag}put system screen_brightness_mode 0 2>/dev/null; "
+            f"settings {uflag}put system screen_brightness 1 2>/dev/null; "
+            f"settings {uflag}put system screen_off_timeout 15000 2>/dev/null; "
+            f"settings {uflag}put secure doze_always_on 0 2>/dev/null || true",
+            timeout=15,
+        )
+
     def nudge_photos_foreground(self, serial: str, acc: AccountProfile) -> None:
-        self._shell(serial, "settings put system screen_brightness 1 2>/dev/null || true")
+        self._apply_low_heat_display(serial, android_user_id=acc.android_user_id)
         self._shell(serial, "input keyevent KEYCODE_WAKEUP")
         time.sleep(0.8)
         self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id)
+        time.sleep(2.5)
+        self._shell(serial, "input keyevent KEYCODE_SLEEP")
 
     def pause_photos_for_cooling(self, serial: str, android_user_id: int = 0) -> None:
         self._shell(serial, f"am force-stop --user {android_user_id} {PHOTOS_PKG} 2>/dev/null || true")
-        self._shell(serial, "settings put system screen_brightness 1 2>/dev/null || true")
+        self._apply_low_heat_display(serial, android_user_id=android_user_id)
         self._shell(serial, "input keyevent KEYCODE_SLEEP")
 
     def get_photos_uid(self, serial: str, android_user_id: int = 0) -> int | None:
@@ -916,8 +969,8 @@ class AdbController:
         return False
 
     def unlock_screen(self, serial: str, pin: str = "") -> tuple[bool, str]:
-        """Wake display and unlock swipe or PIN lockscreen. Strictly redacts PIN and NEVER persists PIN-stage UI dumps."""
-        self._shell(serial, "settings put system screen_brightness 5 2>/dev/null || true")
+        """Wake display at minimum brightness and unlock swipe or PIN lockscreen. Strictly redacts PIN and NEVER persists PIN-stage UI dumps."""
+        self._apply_low_heat_display(serial)
         self._shell(serial, "input keyevent KEYCODE_WAKEUP")
         time.sleep(1.0)
         if not self._is_keyguard_locked(serial):
@@ -928,7 +981,9 @@ class AdbController:
         if not self._is_keyguard_locked(serial):
             return True, "dismissed_keyguard"
 
-        self._shell(serial, "input swipe 540 1650 540 400 350")
+        w, h = self._get_screen_size(serial)
+        swipe_cmd = f"input swipe {w // 2} {int(h * 0.85)} {w // 2} {int(h * 0.22)} 300"
+        self._shell(serial, swipe_cmd)
         time.sleep(1.2)
         if not self._is_keyguard_locked(serial):
             return True, "swipe_unlocked"
@@ -941,6 +996,17 @@ class AdbController:
 
         # Verify keyguard PIN screen is ACTUALLY focused before typing PIN (in-memory dump only, /data/local/tmp only!)
         pre_root = self._dump_ui_xml(serial, save_to=None, allow_sdcard_fallback=False)
+        if pre_root is not None:
+            has_keyguard_pkg = any(n.attrib.get("package") == "com.android.systemui" for n in pre_root.iter("node"))
+            has_pin_ui = self._has_node(pre_root, r"pinEntry|keyguard_pin_view|passwordEntry|lockPattern|key0|key1")
+            if not (has_keyguard_pkg and has_pin_ui):
+                # Retry swipe once in case keyguard bouncer animated slowly after user switch
+                self._shell(serial, swipe_cmd)
+                time.sleep(1.2)
+                if not self._is_keyguard_locked(serial):
+                    return True, "unlocked_before_pin"
+                pre_root = self._dump_ui_xml(serial, save_to=None, allow_sdcard_fallback=False)
+
         if pre_root is None:
             # Secure keyguard on Android 10 may block uiautomator dump; require positive WindowManager focus + policy evidence!
             _, focus_out, _ = self._shell(serial, "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'")
@@ -966,7 +1032,12 @@ class AdbController:
         self._shell_stdin(serial, f"input text {shlex.quote(pin)}", redact_on_error=True)
         time.sleep(0.5)
         self._shell(serial, "input keyevent KEYCODE_ENTER")
-        time.sleep(1.5)
+
+        # Poll up to 8s to absorb Android 10 FBE credential decryption on first secondary-user unlock
+        for _ in range(8):
+            time.sleep(1.0)
+            if not self._is_keyguard_locked(serial):
+                return True, "pin_unlocked"
 
         if self._is_keyguard_locked(serial):
             root = self._dump_ui_xml(serial, save_to=None, allow_sdcard_fallback=False)
@@ -978,7 +1049,10 @@ class AdbController:
                     clickable_only=True,
                     allowed_packages=("com.android.systemui",),
                 )
-                time.sleep(1.5)
+                for _ in range(5):
+                    time.sleep(1.0)
+                    if not self._is_keyguard_locked(serial):
+                        return True, "pin_unlocked"
 
         if not self._is_keyguard_locked(serial):
             return True, "pin_unlocked"
