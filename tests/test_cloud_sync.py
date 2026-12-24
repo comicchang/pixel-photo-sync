@@ -1451,6 +1451,121 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(plan["trash_media_keys"], [])
             self.assertEqual(plan["summary"]["manual_review_only"], 1)
 
+    def test_r10_p0_1_recover_preparing_completes_two_phase_publish_before_tmp_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="syncthing")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("bob", "2023/IMG_50.HEIC", "photo", 12, 1700000000.0)
+            disp.db.commit()
+            item_id = disp.db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            disp.db.create_batch("bob-B101", "bob")
+            disp.db.mark_item_staged(item_id, "bob-B101", "2023_IMG_50_abcd.heic", 12)
+            # Simulate crash right between mark_item_staged commit and os.replace:
+            # only hidden `.{out_name}.{pid}.{ns}.tmp` exists, plus an unreferenced stale tmp!
+            pending_tmp = acc.staging_dir / ".2023_IMG_50_abcd.heic.99.12345.tmp"
+            pending_tmp.write_bytes(b"validpayload")
+            orphan_tmp = acc.staging_dir / ".orphan.99.99999.tmp"
+            orphan_tmp.write_bytes(b"junk")
+
+            disp._recover_interrupted_preparing_batch()
+            final_file = acc.staging_dir / "2023_IMG_50_abcd.heic"
+            self.assertTrue(final_file.is_file(), "Recovery MUST complete interrupted two-phase os.replace before cleaning tmps!")
+            self.assertEqual(final_file.read_bytes(), b"validpayload")
+            self.assertFalse(orphan_tmp.exists(), "Unreferenced orphan tmp must be cleaned up!")
+            b = disp.db.conn.execute("SELECT status, item_count FROM batches WHERE batch_id='bob-B101'").fetchone()
+            self.assertEqual(b["status"], "staged")
+            self.assertEqual(b["item_count"], 1)
+            disp.db.close()
+
+    def test_r10_p0_2_quiet_dir_orphan_mov_and_in_flight_image_defer(self) -> None:
+        import os as _os
+        from app.scanner import scan_account
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            # 1) Quiet directory where ONLY unchanged MOV remains after pending HEIC was deleted
+            d_quiet = acc.source_root / "quiet"
+            d_quiet.mkdir(parents=True, exist_ok=True)
+            f_mov = d_quiet / "IMG_Q1.MOV"
+            f_mov.write_bytes(b"movbytes1234")
+            old_ts = 1700000000.0
+            _os.utime(f_mov, (old_ts, old_ts))
+
+            # 2) In-flight static photo whose matching MOV just arrived -> both MUST be deferred cleanly!
+            d_flight = acc.source_root / "flight"
+            d_flight.mkdir(parents=True, exist_ok=True)
+            f_img = d_flight / "IMG_F1.HEIC"
+            f_fmov = d_flight / "IMG_F1.MOV"
+            f_img.write_bytes(b"heicbytes")
+            f_fmov.write_bytes(b"movbytes")
+            _os.utime(f_img, (old_ts, old_ts))
+            _os.utime(f_fmov, (old_ts, old_ts))
+
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+            db.upsert_discovered(
+                "alice", "quiet/IMG_Q1.HEIC", "live_photo", 500, old_ts,
+                paired_video_rel="quiet/IMG_Q1.MOV", paired_video_size=f_mov.stat().st_size, paired_video_mtime=old_ts, has_motion=True,
+            )
+            db.upsert_discovered("alice", "flight/IMG_F1.HEIC", "photo", f_img.stat().st_size, old_ts)
+            db.commit()
+            flight_id = db.conn.execute("SELECT id FROM items WHERE rel_path='flight/IMG_F1.HEIC'").fetchone()["id"]
+            db.create_batch("alice-BF1", "alice")
+            db.mark_item_staged(flight_id, "alice-BF1", "flight_IMG_F1.heic", f_img.stat().st_size)
+
+            class FakeET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def get_tags(self, paths, tags=None, params=None):
+                    return [{"SourceFile": p, "ContentIdentifier": "CID-F1"} for p in paths]
+
+            with patch("exiftool.ExifToolHelper", return_value=FakeET()):
+                res = scan_account(cfg, acc, db, force_rescan=False)
+            self.assertTrue(res["ok"])
+            q_mov = db.conn.execute("SELECT item_type, status FROM items WHERE rel_path='quiet/IMG_Q1.MOV'").fetchone()
+            self.assertIsNotNone(q_mov, "Orphan MOV in quiet dir MUST be released as standalone video!")
+            self.assertEqual(q_mov["item_type"], "video")
+            self.assertEqual(q_mov["status"], "pending")
+            # In-flight photo stayed untouched AND its newly arrived MOV was deferred (not inserted standalone!)
+            f_row = db.conn.execute("SELECT status, item_type FROM items WHERE id=?", (flight_id,)).fetchone()
+            self.assertEqual(f_row["status"], "staged")
+            self.assertEqual(f_row["item_type"], "photo")
+            f_mov_row = db.conn.execute("SELECT id FROM items WHERE rel_path='flight/IMG_F1.MOV'").fetchone()
+            self.assertIsNone(f_mov_row)
+            db.close()
+
+    def test_r10_p1_db_complete_rejects_leftover_staged_and_adb_shell_no_pty_echo(self) -> None:
+        from app.db import BatchNotActiveError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = ProgressDB(root / "progress.db")
+            db.upsert_discovered("alice", "2023/IMG_1.HEIC", "photo", 100, 1700000000.0)
+            db.commit()
+            iid = db.conn.execute("SELECT id FROM items").fetchone()["id"]
+            db.create_batch("alice-B102", "alice")
+            db.mark_item_staged(iid, "alice-B102", "IMG_1.heic", 100)
+            with self.assertRaises(BatchNotActiveError):
+                db.update_batch("alice-B102", status="completed")
+            db.close()
+
+            cfg = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg)
+            seen_args: list[list[str]] = []
+
+            def fake_run(args, timeout=30, serial=None, redact_on_error=False, stdin_text=None):
+                seen_args.append(list(args))
+                return subprocess.CompletedProcess(["adb", *args], 0, "echoed 123456", "")
+
+            with patch.object(adb, "_run", side_effect=fake_run):
+                rc, out, err = adb._shell_stdin("S1", "input text 123456", redact_on_error=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_args[0], ["shell", "-T"])
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+
 
 if __name__ == "__main__":
     unittest.main()

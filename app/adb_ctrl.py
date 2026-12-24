@@ -111,15 +111,17 @@ class AdbController:
         timeout: int = 30,
         redact_on_error: bool = True,
     ) -> tuple[int, str, str]:
-        """Execute a sensitive command via `adb shell` stdin so secrets NEVER appear in process argv / /proc/cmdline."""
+        """Execute a sensitive command via `adb shell -T` (no PTY echo) stdin so secrets NEVER appear in argv or stdout."""
         res = self._run(
-            ["shell"],
+            ["shell", "-T"],
             timeout=timeout,
             serial=serial,
             redact_on_error=redact_on_error,
             stdin_text=f"{shell_script}\nexit\n",
         )
-        return res.returncode, res.stdout.strip(), res.stderr.strip()
+        out = "" if redact_on_error else res.stdout.strip()
+        err = "" if redact_on_error else res.stderr.strip()
+        return res.returncode, out, err
 
     def ensure_wireless_if_configured(self) -> None:
         if self.cfg.adb_device_serial and ":" in self.cfg.adb_device_serial:
@@ -335,7 +337,15 @@ class AdbController:
         local_size = local_path.stat().st_size
         local_mtime = int(local_path.stat().st_mtime)
 
-        res = self._run(["push", str(local_path), remote_tmp], timeout=600, serial=serial)
+        self._shell(serial, f"rm -f {shlex.quote(remote_tmp)}", timeout=15)
+        try:
+            res = self._run(["push", str(local_path), remote_tmp], timeout=600, serial=serial)
+        except RuntimeError:
+            try:
+                self._shell(serial, f"rm -f {shlex.quote(remote_tmp)}", timeout=15)
+            except Exception:
+                pass
+            raise
         if res.returncode != 0:
             self._shell(serial, f"rm -f {shlex.quote(remote_tmp)}")
             raise RuntimeError(f"adb push {remote_name} failed: {res.stderr.strip() or res.stdout.strip()}")

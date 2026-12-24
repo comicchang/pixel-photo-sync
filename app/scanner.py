@@ -229,6 +229,7 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
 
                 media_files: list[tuple[str, Path, os.stat_result]] = []
                 stat_failed_rels: set[str] = set()
+                zero_size_rels: set[str] = set()
                 dir_has_new_or_changed = force_rescan
 
                 for fname in sorted(filenames):
@@ -247,6 +248,7 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
                         log.error("[%s] stat failed for %s: %s", acc.name, fpath, exc)
                         continue
                     if st.st_size <= 0:
+                        zero_size_rels.add(rel)
                         continue
                     media_seen += 1
                     media_files.append((rel, fpath, st))
@@ -255,11 +257,21 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
                         dir_has_new_or_changed = True
 
                 dir_rels = {e[0] for e in media_files}
-                # Detect vanished paired MOVs (image still on disk, paired MOV deleted from NAS, NOT merely stat-failed)
+                unavailable_rels = stat_failed_rels | zero_size_rels
+                # Detect vanished paired MOVs OR vanished paired still images (symmetric!)
                 if not dir_has_new_or_changed:
                     for rel, _, _ in media_files:
                         pinfo = img_to_paired_info.get(rel)
-                        if pinfo and pinfo[0] not in dir_rels and pinfo[0] not in stat_failed_rels:
+                        if pinfo and pinfo[0] not in dir_rels and pinfo[0] not in unavailable_rels:
+                            dir_has_new_or_changed = True
+                            break
+                        vinfo = known_paired_videos.get(rel)
+                        if (
+                            vinfo
+                            and vinfo[1] not in ("backed_up", "skipped_cloud", "staged", "on_device")
+                            and vinfo[0] not in dir_rels
+                            and vinfo[0] not in unavailable_rels
+                        ):
                             dir_has_new_or_changed = True
                             break
 
@@ -311,9 +323,9 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
                         mov_by_cid.setdefault(cid, []).append(e)
 
                 def _is_unstable(mtime: float) -> bool:
-                    # Use live clock; treat small future clock-skew (<300s ahead) as unstable too
+                    # Use live clock; treat any future mtime or recently written file as unstable (fail-closed)
                     age = time.time() - mtime
-                    return -300.0 <= age < cfg.stability_seconds
+                    return age < cfg.stability_seconds
 
                 for img_rel, img_path, img_st in images:
                     sig = known.get(img_rel)
@@ -325,8 +337,16 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
                     pinfo = img_to_paired_info.get(img_rel)
                     expected_mov = pinfo[0] if pinfo else None
                     prev_img_status = pinfo[1] if pinfo else ""
-                    if expected_mov and expected_mov in stat_failed_rels:
-                        # Transient stat() failure on paired MOV: defer whole pair, NEVER degrade to static photo!
+                    if img_rel in in_flight_rels:
+                        # Active staged/on_device image: defer cleanly without calling upsert or splitting MOV!
+                        if expected_mov:
+                            deferred_mov_rels.add(expected_mov)
+                        same_stem_mov = mov_by_stem_map.get(img_path.stem.lower())
+                        if same_stem_mov:
+                            deferred_mov_rels.add(same_stem_mov[0])
+                        continue
+                    if expected_mov and expected_mov in unavailable_rels:
+                        # Transient stat() failure or 0-byte writing MOV: defer whole pair, NEVER degrade to static photo!
                         deferred_mov_rels.add(expected_mov)
                         continue
                     if str(img_path) in exif_failed:
@@ -426,7 +446,7 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
                                 stats["native_motion"] += 1
 
                 for vid_rel, vid_path, vid_st in videos:
-                    if vid_rel in paired_mov_rels or vid_rel in deferred_mov_rels:
+                    if vid_rel in paired_mov_rels or vid_rel in deferred_mov_rels or vid_rel in in_flight_rels:
                         continue
                     # If same-stem still image failed ExifTool in this scan, defer MOV too (never split Live Photo!)
                     if vid_path.suffix.lower() == ".mov" and vid_path.stem.lower() in deferred_img_stems:
@@ -436,8 +456,8 @@ def scan_account(cfg: Config, acc: AccountProfile, db: ProgressDB, force_rescan:
                     pair_info = known_paired_videos.get(vid_rel)
                     if pair_info is not None:
                         paired_img_rel, paired_img_status = pair_info
-                        if paired_img_rel in stat_failed_rels:
-                            # Transient stat() failure on paired still image: defer MOV, never release as orphan!
+                        if paired_img_rel in unavailable_rels:
+                            # Transient stat() failure or 0-byte writing still image: defer MOV, never release as orphan!
                             continue
                         if paired_img_status in ("backed_up", "skipped_cloud", "staged", "on_device") or paired_img_rel in dir_rels:
                             continue
@@ -507,6 +527,10 @@ def scan_all_accounts(cfg: Config, db: ProgressDB, force_rescan: bool = False) -
         try:
             out[acc.name] = scan_account(cfg, acc, db, force_rescan=force_rescan)
         except Exception as exc:
+            try:
+                db.conn.rollback()
+            except Exception:
+                pass
             log.exception("[%s] Unhandled exception during scan_account: %s", acc.name, exc)
             out[acc.name] = {"ok": False, "errors": [f"unhandled_scan_error:{exc}"]}
     return out

@@ -356,6 +356,13 @@ class ProgressDB:
             raise ValueError(f"Disallowed batch update columns: {sorted(unknown)}")
         if "status" in fields and fields["status"] not in VALID_BATCH_STATUSES:
             raise ValueError(f"Invalid batch status: {fields['status']!r}")
+        if fields.get("status") == "completed":
+            leftover = self.conn.execute(
+                "SELECT 1 FROM items WHERE batch_id=? AND status IN ('staged', 'on_device') LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if leftover is not None:
+                raise BatchNotActiveError(f"Refusing to complete batch {batch_id}: staged/on_device items remain")
         cols = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [batch_id]
         # Never allow ordinary updates to revive a terminal ('completed'/'abandoned') batch!
@@ -510,9 +517,10 @@ class ProgressDB:
             chunk = output_names[i : i + 500]
             placeholders = ",".join("?" for _ in chunk)
             cur = self.conn.execute(
-                f"UPDATE items SET status='on_device', updated_at=? "
-                f"WHERE batch_id=? AND status='staged' AND output_name IN ({placeholders})",
-                [now, batch_id, *chunk],
+                f"UPDATE items SET status='on_device', error_msg=NULL, updated_at=? "
+                f"WHERE batch_id=? AND status='staged' AND output_name IN ({placeholders}) "
+                f"AND EXISTS (SELECT 1 FROM batches WHERE batch_id=? AND status IN ('preparing', 'staged', 'pushing', 'on_device', 'stuck'))",
+                [now, batch_id, *chunk, batch_id],
             )
             total += cur.rowcount
         self.conn.commit()
@@ -527,9 +535,10 @@ class ProgressDB:
             chunk = output_names[i : i + 500]
             placeholders = ",".join("?" for _ in chunk)
             cur = self.conn.execute(
-                f"UPDATE items SET status='backed_up', updated_at=? "
-                f"WHERE batch_id=? AND status IN ('staged', 'on_device') AND output_name IN ({placeholders})",
-                [now, batch_id, *chunk],
+                f"UPDATE items SET status='backed_up', error_msg=NULL, updated_at=? "
+                f"WHERE batch_id=? AND status IN ('staged', 'on_device') AND output_name IN ({placeholders}) "
+                f"AND EXISTS (SELECT 1 FROM batches WHERE batch_id=? AND status IN ('preparing', 'staged', 'pushing', 'on_device', 'stuck'))",
+                [now, batch_id, *chunk, batch_id],
             )
             total += cur.rowcount
         self.conn.commit()
@@ -545,16 +554,20 @@ class ProgressDB:
         return self.conn.execute("SELECT * FROM items WHERE batch_id=? ORDER BY id ASC", (batch_id,)).fetchall()
 
     def retry_failed(self, account: str | None = None) -> int:
+        active_guard = (
+            "AND (batch_id IS NULL OR batch_id NOT IN ("
+            "SELECT batch_id FROM batches WHERE status IN ('preparing', 'staged', 'pushing', 'on_device', 'stuck')))"
+        )
         if account:
             cur = self.conn.execute(
-                "UPDATE items SET status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
-                "error_msg=NULL, updated_at=? WHERE account=? AND status='failed'",
+                f"UPDATE items SET status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
+                f"error_msg=NULL, updated_at=? WHERE account=? AND status='failed' {active_guard}",
                 (time.time(), account),
             )
         else:
             cur = self.conn.execute(
-                "UPDATE items SET status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
-                "error_msg=NULL, updated_at=? WHERE status='failed'",
+                f"UPDATE items SET status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
+                f"error_msg=NULL, updated_at=? WHERE status='failed' {active_guard}",
                 (time.time(),),
             )
         self.conn.commit()

@@ -49,11 +49,6 @@ def _staging_media_files_strict(staging_dir: Path) -> set[str] | None:
         return None
 
 
-def _staging_media_files(staging_dir: Path) -> set[str]:
-    res = _staging_media_files_strict(staging_dir)
-    return set() if res is None else res
-
-
 def _remove_staging_files(staging_dir: Path, names: list[str]) -> None:
     for name in names:
         p = staging_dir / name
@@ -181,18 +176,35 @@ class Dispatcher:
         batch_id = active["batch_id"]
         if active["status"] == "preparing":
             acc = self.cfg.get_account(active["account"])
-            self._cleanup_hidden_staging_tmps(acc.staging_dir)
             staged_items = self.db.get_batch_items(batch_id, statuses=("staged",))
-            if staged_items:
-                total_bytes = sum(int(r["output_size"] or 0) for r in staged_items)
+            # Complete any interrupted two-phase publish BEFORE deleting orphan `.*.tmp` files!
+            ready_items = []
+            for row in staged_items:
+                out_name = row["output_name"]
+                if not out_name:
+                    self.db.mark_item_failed(row["id"], "Interrupted preparing row missing output_name", batch_id=batch_id)
+                    continue
+                final_path = acc.staging_dir / out_name
+                if not final_path.is_file() and acc.staging_dir.is_dir():
+                    matches = sorted(acc.staging_dir.glob(f".{out_name}.*.tmp"))
+                    if matches:
+                        os.replace(matches[-1], final_path)
+                        log.warning("[%s] Completed interrupted two-phase publish for %s during recovery.", acc.name, out_name)
+                if final_path.is_file():
+                    ready_items.append(row)
+                else:
+                    self.db.mark_item_failed(row["id"], f"Interrupted preparing file missing after recovery: {out_name}", batch_id=batch_id)
+            self._cleanup_hidden_staging_tmps(acc.staging_dir)
+            if ready_items:
+                total_bytes = sum(int(r["output_size"] or 0) for r in ready_items)
                 self.db.update_batch(
                     batch_id,
                     status="staged",
-                    item_count=len(staged_items),
+                    item_count=len(ready_items),
                     total_bytes=total_bytes,
-                    note=f"recovered_from_preparing(staged={len(staged_items)})",
+                    note=f"recovered_from_preparing(staged={len(ready_items)})",
                 )
-                log.warning("[%s] Recovered interrupted batch %s -> staged (%d items)", active["account"], batch_id, len(staged_items))
+                log.warning("[%s] Recovered interrupted batch %s -> staged (%d items)", active["account"], batch_id, len(ready_items))
             else:
                 self.db.update_batch(batch_id, status="completed", completed_at=time.time(), note="recovered_empty_preparing")
                 log.warning("[%s] Closed empty interrupted preparing batch %s", active["account"], batch_id)
@@ -467,7 +479,9 @@ class Dispatcher:
             log.info("[%s] Residual %d file(s) in %s; triggering rate-limited native Free up space.", acc.name, count, where)
             if acc.transport == "syncthing":
                 self.adb.nudge_syncthing_foreground(serial, acc.android_user_id)
-            self.adb.trigger_native_free_up_space(serial, acc)
+            res = self.adb.trigger_native_free_up_space(serial, acc)
+            if "pin_missing" in res["outcome"] or "pin_rejected" in res["outcome"] or "account_mismatch" in res["outcome"]:
+                self._handle_profile_error(acc, res["outcome"])
         else:
             log.warning("[%s] Residual %d file(s) persist in %s (cooldown active); rotating to next account.", acc.name, count, where)
             self.notifier.send(
@@ -524,9 +538,19 @@ class Dispatcher:
         if active is not None:
             acc = self.cfg.get_account(active["account"])
             if self.db.is_paused(acc.name):
+                # If the paused account's batch has 0 staged & 0 on_device items (crash right before finalize), close it!
+                staged_left = self.db.get_batch_items(active["batch_id"], statuses=("staged",))
+                on_dev_left = self.db.get_batch_items(active["batch_id"], statuses=("on_device",))
+                if not staged_left and not on_dev_left:
+                    backed_up_items = self.db.get_batch_items(active["batch_id"], statuses=("backed_up",))
+                    if backed_up_items:
+                        self._finalize_batch(acc, active["batch_id"], "paused_recovered_cleared", serial=serial)
+                    else:
+                        self.db.abandon_batch(active["batch_id"], reason="account_paused_empty_batch")
+                        self.db.set_kv("last_served_account", acc.name)
+                    return
                 # If the paused account's batch is NOT yet on device, release the global slot ONLY when safe:
                 # NEVER delete host staging files of a live Syncthing folder (would propagate DELETE to phone!).
-                on_dev_left = self.db.get_batch_items(active["batch_id"], statuses=("on_device",))
                 if not on_dev_left and active["status"] in ("staged", "pushing", "stuck"):
                     if acc.transport == "adb":
                         staged_rows = self.db.get_batch_items(active["batch_id"], statuses=("staged",))
@@ -689,7 +713,9 @@ class Dispatcher:
             if now_ls - last_ls >= 1800:
                 self._residual_freeup_ts[next_acc.name] = now_ls
                 log.warning("[%s] Pixel 1 free space low (%d MB < reserve %d MB); triggering rate-limited Free up space", next_acc.name, info.free_mb, self.cfg.min_device_free_mb)
-                self.adb.trigger_native_free_up_space(serial, next_acc)
+                res_ls = self.adb.trigger_native_free_up_space(serial, next_acc)
+                if "pin_missing" in res_ls["outcome"] or "pin_rejected" in res_ls["outcome"] or "account_mismatch" in res_ls["outcome"]:
+                    self._handle_profile_error(next_acc, res_ls["outcome"])
             else:
                 log.warning("[%s] Pixel 1 free space still low (%d MB); rotating account while freeup cooldown active.", next_acc.name, info.free_mb)
             self.notifier.send(
@@ -784,7 +810,7 @@ class Dispatcher:
                     self._push_fail_streak[batch_id] = fails
                     log.error("[%s] Push error for %s (streak=%d): %s", acc.name, out_name, fails, exc)
                     if fails >= 5:
-                        self.db.update_batch(batch_id, status="stuck", note=f"adb_push_failed({fails}): {str(exc)[:120]}")
+                        self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {str(exc)[:120]}", self.cfg))
                         self.notifier.send(
                             f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] ADB 推送连续失败</b>\n"
                             f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(out_name)}</code> 连续失败 {fails} 次：<code>{esc(str(exc)[:180])}</code>。",
@@ -879,6 +905,11 @@ class Dispatcher:
         if not present_items:
             log.error("[%s] Syncthing batch %s has 0 staged files on disk; abandoning batch.", acc.name, batch_id)
             self.db.abandon_batch(batch_id, reason="syncthing_no_staged_files_on_disk")
+            self.notifier.send(
+                f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] Syncthing 投递前中转文件丢失</b>：批次 <code>{esc(batch_id)}</code> 无可用文件，已安全中止该批次。",
+                dedup_key=f"syncthing_empty_{batch_id}",
+                cooldown_sec=3600,
+            )
             return
 
         out_names = [r["output_name"] for r in present_items if r["output_name"]]
@@ -1005,8 +1036,17 @@ class Dispatcher:
         )
         self.db.set_kv("last_served_account", acc.name)
         if serial and acc.transport == "syncthing":
-            self.adb.stop_syncthing_app(serial, android_user_id=acc.android_user_id)
-        log.info("[%s] Batch %s finalized (%s, backed_up=%d)! Next tick will rotate accounts.", acc.name, batch_id, note, backed_up_count)
+            try:
+                self.adb.stop_syncthing_app(serial, android_user_id=acc.android_user_id)
+            except Exception as exc:
+                log.warning("[%s] stop_syncthing_app failed after batch finalize (non-fatal): %s", acc.name, exc)
+        log.info("[%s] Batch %s finalized (%s, backed_up=%d, failed=%d)! Next tick will rotate accounts.", acc.name, batch_id, note, backed_up_count, failed_in_batch)
+        if failed_in_batch > 0:
+            self.notifier.send(
+                f"⚠️ <b>Pixel Photo Sync [{esc(acc.name)}] 批次结单含失败项</b>：批次 <code>{esc(batch_id)}</code> 完成 {backed_up_count} 项、失败/缺失 {failed_in_batch} 项，请运行 <code>pixel-sync failed --account {esc(acc.name)}</code> 排查。",
+                dedup_key=f"finalize_failed_{batch_id}",
+                cooldown_sec=3600,
+            )
         if (
             self.cfg.test_limit > 0
             and expected_item_count > 0

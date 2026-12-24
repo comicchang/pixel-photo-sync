@@ -42,7 +42,9 @@ class SyncthingClient:
 
     def _urlopen(self, req: urllib.request.Request, timeout: int = 8) -> Any:
         if req.full_url.startswith("https://"):
-            return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_ctx)
+            host = urllib.parse.urlparse(req.full_url).hostname
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_ctx)
         return urllib.request.urlopen(req, timeout=timeout)
 
     def _get_api_key(self) -> str:

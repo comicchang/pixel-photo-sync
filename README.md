@@ -101,7 +101,7 @@ Android 10 对多用户/工作资料实施严格的存储命名空间隔离，�
 - **原生释放空间（零盲删 + 邮箱与用户核验）**：通过跨语言 `resource-id`（`account_particle_disc` → 核验当前账号菜单内可见配置的 `google_email` → `释放空间|Free up space` → 每轮复核当前前台 Android user ID → `free_up_button` → `free_up_space_completed_title` / `done_button`）配合中英文文字兜底自动点击（确认弹窗限定仅点击 Photos/系统权限包内按钮），内置 ANR 弹窗检测与重启恢复，删除等待超时 `300s`，UI 快照保存在 `data/logs/ui_dump_<account>.xml`。
 - **双通道 Fail-Closed 异常清空拦截**：无论是 ADB 还是 Syncthing 通道，**仅当本批次确实收到原生释放空间 UI 完成信号（`freed_ok`，不含 `freed_timeout`）并在有界结算窗口内**，才允许将文件消失判定为 `backed_up`，结算完成后立即收回授权（`freeup_executed_at=None`）；任何失败尝试均不解除该守卫；在释放窗外发生 Syncthing 反向清空或手机端误删时立即置 `stuck` 并发告警。同时，NFS 源目录断挂/空目录/零媒体占位、设备 `free_mb`/`battery_temp_c` 不可读、设备端 `sha256sum` 失败、Syncthing API 瞬时不可达均实行 Fail-Closed（不标缺失、不误删 staging、不假完成）。
 - **滞回电池温控**：全程监控 `dumpsys battery` 温度，达到 `≥42.0°C` 立即 `force-stop --user <uid>` Google Photos 并熄屏降温，直至 `≤36.0°C` 才恢复，保护 10 年机龄 Pixel 1 电池不鼓包。
-- **崩溃自愈与单批次互斥**：SQLite 引擎级唯一局部索引强制全局单 active batch 互斥；`mark_item_staged`/`mark_item_failed`/`update_batch`/`mark_batch_items_status` 全链路带活跃状态与归属 CAS 防止废弃复活或跨批污染；提供 `pixel-sync abandon-batch` CLI 逃生口幂等中止卡死批次并将未备份项归还 `pending`。容器内 **38/38 回归单测全部通过**。
+- **崩溃自愈与单批次互斥**：SQLite 引擎级唯一局部索引强制全局单 active batch 互斥；`mark_item_staged`/`mark_item_failed`/`update_batch`/`mark_batch_items_status`/`mark_batch_items_on_device_by_output`/`mark_items_backed_up_by_output` 全链路带活跃状态与归属 CAS 防止废弃复活或跨批污染；中断的 `preparing` 批次重启先补完两阶段 `os.replace` 再清理孤立 `.tmp`；提供 `pixel-sync abandon-batch` CLI 逃生口幂等中止卡死批次并将未备份项归还 `pending`。容器内 **41/41 回归单测全部通过**。
 
 ---
 
