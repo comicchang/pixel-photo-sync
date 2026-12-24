@@ -411,14 +411,14 @@ class Dispatcher:
                 log.error("[%s] PIN rejected %d times; auto-paused account to prevent Android lockout!", acc.name, cnt)
                 self.notifier.send(
                     f"🛑 <b>Pixel Photo Sync [{esc(acc.name)}] PIN 熔断暂停</b>\n"
-                    f"连续 {cnt} 次锁屏 PIN 校验失败（<code>{esc(reason)}</code>），已自动暂停账号 <code>{esc(acc.name)}</code> 防止触发系统锁定。请检查 <code>/root/pixel-photo-sync/.secrets.env</code> 中 <code>{esc(acc.pin_env)}</code> 后执行 <code>pixel-sync resume --account {esc(acc.name)}</code>。",
+                    f"连续 {cnt} 次锁屏 PIN 校验失败（<code>{esc(reason)}</code>），已自动暂停账号 <code>{esc(acc.name)}</code> 防止触发系统锁定。请检查 <code>/volume1/docker/pixel-photo-sync/.secrets.env</code> 中 <code>{esc(acc.pin_env)}</code> 后执行 <code>pixel-sync resume --account {esc(acc.name)}</code>。",
                     dedup_key=f"pin_breaker_{acc.name}",
                     cooldown_sec=3600,
                 )
         elif "pin_missing" in reason:
             self.notifier.send(
                 f"🔒 <b>Pixel Photo Sync [{esc(acc.name)}] 缺少锁屏 PIN</b>\n"
-                f"Pixel 1 的 <code>{esc(acc.name)}</code> Profile 处于 PIN 锁屏态，请在 <code>/root/pixel-photo-sync/.secrets.env</code> 填写 <code>{esc(acc.pin_env)}</code> 并重启容器。",
+                f"Pixel 1 的 <code>{esc(acc.name)}</code> Profile 处于 PIN 锁屏态，请在 <code>/volume1/docker/pixel-photo-sync/.secrets.env</code> 填写 <code>{esc(acc.pin_env)}</code> 并重启容器。",
                 dedup_key=f"pin_missing_{acc.name}",
                 cooldown_sec=3600,
             )
@@ -651,7 +651,7 @@ class Dispatcher:
                 )
                 self.notifier.send(
                     f"🔄 <b>Pixel Photo Sync [{esc(next_acc.name)}] 待配对 Syncthing</b>\n"
-                    f"副 Profile <code>{esc(next_acc.name)}</code> 尚未在 Syncthing WebUI (<code>:8384</code>) 完成共享目录 <code>{esc(next_acc.syncthing_folder_id)}</code> 与手机设备配对，已暂时跳过优先轮转其他账号。",
+                    f"副 Profile <code>{esc(next_acc.name)}</code> 尚未在 Syncthing WebUI (<code>https://192.0.2.10:8385</code>) 完成共享目录 <code>{esc(next_acc.syncthing_folder_id)}</code> 与手机设备配对，已暂时跳过优先轮转其他账号。",
                     dedup_key=f"syncthing_unconfigured_{next_acc.name}",
                     cooldown_sec=3600,
                 )
@@ -1299,7 +1299,7 @@ class Dispatcher:
                 f"⚠️ <b>Pixel Photo Sync [{esc(acc.name)}] 批次滞留提醒</b>\n"
                 f"批次 <code>{esc(batch_id)}</code> 经 {attempts} 次原生释放空间后仍有 <b>{len(still_left)}</b> 个文件未清（程序严禁盲删）。\n"
                 f"样例：<code>{esc(sample_names)}</code>\n"
-                f"上次 UI 状态：<code>{esc(res['outcome'])}</code>（详情见 <code>/root/pixel-photo-sync/data/logs/ui_dump_{esc(acc.name)}.xml</code>）。",
+                f"上次 UI 状态：<code>{esc(res['outcome'])}</code>（详情见 <code>/volume1/docker/pixel-photo-sync/data/logs/ui_dump_{esc(acc.name)}.xml</code>）。",
                 dedup_key=f"stuck_{batch_id}",
                 cooldown_sec=7200,
             )

@@ -83,7 +83,7 @@ def cmd_status(cfg: Config, db: ProgressDB) -> None:
 
     adb = AdbController(cfg)
     serial, state, detail = adb.find_target_device()
-    print(f"\n--- Pixel 1 USB-ADB ({cfg.adb_server_socket}) ---")
+    print(f"\n--- Pixel 1 USB-ADB ({cfg.adb_server_socket or 'local USB'}) ---")
     print(f"  State  : {state} ({detail})")
     if state == "ready" and serial:
         di = adb.get_device_info(serial)

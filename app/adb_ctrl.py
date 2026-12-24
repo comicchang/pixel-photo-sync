@@ -149,7 +149,7 @@ class AdbController:
             return None, "server_error", str(exc)
 
         if not devices:
-            return None, "not_found", "No USB/ADB devices attached to PVE host"
+            return None, "not_found", "No USB/ADB devices attached (check USB passthrough to Synology VM)"
 
         if self.cfg.adb_device_serial:
             for serial, state, desc in devices:

@@ -10,9 +10,14 @@ services:
     env_file:
       - .env
       - .secrets.env
+    environment:
+      - HOME=/data/adb-home
+    device_cgroup_rules:
+      - "c 189:* rwm"
     volumes:
-      - /mnt/synology-photos:/sources/alice:ro
-      - /mnt/synology-photos-bob:/sources/bob:ro
+      - /volume1/homes/alice/Photos:/sources/alice:ro
+      - /volume1/homes/bob/Photos:/sources/bob:ro
+      - /dev/bus/usb:/dev/bus/usb
       - ./profiles.json:/config/profiles.json:ro
       - ./syncthing-config:/syncthing-config:ro
       - ./staging:/staging

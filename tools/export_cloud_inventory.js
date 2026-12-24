@@ -186,5 +186,5 @@
   a.href = URL.createObjectURL(blob);
   a.download = `cloud_inventory_${ACCOUNT_LABEL}_${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
-  console.log(`[pixel-sync] ✅ 导出校验通过！映射 [${signedInEmail || "未知"} <-> ${ACCOUNT_LABEL}]，共 ${payload.total} 条（补齐 ${enrichedCount} 条），请拷贝到 192.0.2.20:/root/pixel-photo-sync/data/`);
+  console.log(`[pixel-sync] ✅ 导出校验通过！映射 [${signedInEmail || "未知"} <-> ${ACCOUNT_LABEL}]，共 ${payload.total} 条（补齐 ${enrichedCount} 条），请拷贝到 192.0.2.10:/volume1/docker/pixel-photo-sync/data/`);
 })();

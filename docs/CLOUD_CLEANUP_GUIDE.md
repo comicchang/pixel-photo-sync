@@ -1,6 +1,6 @@
 # 云端旧照自动跳过、旧静态替换动态与早期重复清理指南
 
-> 本流程采用**零常驻 Google 登录态**的半手动安全设计：由你在已登录 `https://photos.google.com` 的浏览器（或交由 Agent 经 Chrome DevTools）运行只读导出与回收站脚本，由服务端 Python 引擎做严格 Fail-Closed 精确匹配与计划生成。
+> 本流程采用**零常驻 Google 登录态**的半手动安全设计：由你在已登录 `https://photos.google.com` 的浏览器（或交由 Agent 经 Chrome DevTools）运行只读导出与回收站脚本，由群晖 `192.0.2.10` 上的 `pixel-photo-sync` 引擎做严格 Fail-Closed 精确匹配与计划生成。
 >
 > **严守红线**：脚本**不包含永久清空回收站接口**，所有清理动作均先进入**待审复核相册**供你目视确认，再移入 **60 天回收站**（随时可一键全量 `restore` 还原）。
 
@@ -8,7 +8,7 @@
 
 ## 前置条件
 
-1. 在 `192.0.2.20:/root/pixel-photo-sync/profiles.json` 中已为目标账号填好准确的 `google_email`（例如 `"alice@example.com"`），未配置时程序会 Fail-Closed 直接拒绝执行。
+1. 在 `192.0.2.10:/volume1/docker/pixel-photo-sync/profiles.json` 中已为目标账号填好准确的 `google_email`（例如 `"alice@example.com"`），未配置时程序会 Fail-Closed 直接拒绝执行。
 2. 清单新鲜度强制 **`≤ 7 天`**，超期请重新导出，绝不用陈旧清单做跳过或清理决策。
 
 ---
@@ -23,9 +23,9 @@
 4. 脚本会自动读取当前登录的 Google 邮箱并弹窗让你**手动输入本地账号名**（`alice` 或 `bob`，无默认值防串号）。
 5. 静待遍历完成（100% 只读，调用 `lcxiM` + `EWgK9e`，补齐率 `<95%` 或任何 RPC 报错会立即中止防截断），完成后浏览器会自动下载：
    - `cloud_inventory_alice_YYYY-MM-DD.json`
-6. 拷贝到 `192.0.2.20`：
+6. 拷贝到群晖 `192.0.2.10`：
    ```bash
-   scp ~/Downloads/cloud_inventory_alice_*.json root@192.0.2.20:/root/pixel-photo-sync/data/cloud_inventory_alice.json
+   scp ~/Downloads/cloud_inventory_alice_*.json alice@192.0.2.10:/volume1/docker/pixel-photo-sync/data/cloud_inventory_alice.json
    ```
 
 ---
@@ -34,7 +34,7 @@
 
 1. **先预览（Dry-run，不修改数据库）**：
    ```bash
-   ssh root@192.0.2.20 \
+   ssh alice@192.0.2.10 \
      'docker exec pixel-photo-sync pixel-sync import-cloud --account alice --file /data/cloud_inventory_alice.json'
    ```
    判定规则（全部 Fail-Closed）：
@@ -47,7 +47,7 @@
      - 此前标过 `skipped_cloud` 但新清单里已消失或质量不达标的条目 → **自动自愈重排回 `pending`**。
 2. **确认统计无误后正式应用**：
    ```bash
-   ssh root@192.0.2.20 \
+   ssh alice@192.0.2.10 \
      'docker exec pixel-photo-sync pixel-sync import-cloud --account alice --file /data/cloud_inventory_alice.json --apply'
    ```
    > 随时可用 `docker exec pixel-photo-sync pixel-sync unskip-cloud --account alice` 一键撤销跳过标记。
@@ -61,11 +61,11 @@
 ### 3.1 生成清理计划与可读审查报告（只读）
 
 ```bash
-ssh root@192.0.2.20 \
+ssh alice@192.0.2.10 \
   'docker exec pixel-photo-sync pixel-sync plan-cleanup --account alice --file /data/cloud_inventory_alice.json'
 ```
 
-程序会在 `/root/pixel-photo-sync/data/cleanup/` 生成两份文件：
+程序会在 `/volume1/docker/pixel-photo-sync/data/cleanup/` 生成两份文件：
 - `cleanup_report_alice_YYYYMMDD_HHMMSS.md`：分类计数、预计回收配额 GB、抽查对照表（含保留项 vs 待删项详情与相册复核提醒）；
 - `cleanup_plan_alice_YYYYMMDD_HHMMSS.json`：含 `google_email`、`generated_epoch`、`trash_media_keys`、`trash_dedup_keys`（严格 1:1 对齐）。
 
@@ -106,7 +106,7 @@ ssh root@192.0.2.20 \
    ```javascript
    window.PIXEL_CLEANUP_MODE = "trash";
    ```
-   再次粘贴运行 `tools/apply_cloud_cleanup.js`，确认弹窗后每批 100 项限速调用 `XwAOJf` 移入 60 天回收站。完成后刷新页面并重新导出清单核对回收站数量。
+   再次粘贴运行 [`tools/apply_cloud_cleanup.js`](../tools/apply_cloud_cleanup.js)，确认弹窗后每批 100 项限速调用 `XwAOJf` 移入 60 天回收站。完成后刷新页面并重新导出清单核对回收站数量。
 4. **一键反悔还原（60 天内随时可用）**：
    ```javascript
    window.PIXEL_CLEANUP_MODE = "restore";
