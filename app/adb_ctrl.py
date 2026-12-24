@@ -775,31 +775,55 @@ class AdbController:
             return sz
         return (1080, 1920)
 
-    def _apply_low_heat_display(self, serial: str, android_user_id: int | None = None) -> None:
-        """Keep screen at minimum backlight (1) with auto-brightness/AOD/stay-awake disabled to minimize heat."""
+    def set_display_power(self, serial: str, on: bool) -> bool:
+        """
+        scrcpy-style physical OLED display power control via SurfaceControl.setDisplayPowerMode:
+        - on=False (mode 0, POWER_MODE_OFF): turns physical display completely OFF (zero heat) WITHOUT locking keyguard.
+        - on=True  (mode 2, POWER_MODE_NORMAL): restores normal display power.
+        """
+        mode = 2 if on else 0
+        try:
+            self._ensure_mediastore_helper(serial)
+            rc, out, _ = self._shell(
+                serial,
+                f"CLASSPATH={shlex.quote(MEDIASTORE_HELPER_REMOTE)} app_process /system/bin MediaStoreIO display {mode}",
+                timeout=15,
+            )
+            return rc == 0 and f"DISPLAY_MODE {mode}" in out
+        except Exception as exc:
+            log.debug("set_display_power(%s) unavailable: %s", on, exc)
+            return False
+
+    def _apply_low_heat_display(self, serial: str, android_user_id: int | None = None, power_off: bool = True) -> None:
+        """Disable auto-lock/timeout while plugged in and physically power off OLED panel (scrcpy mode) for zero display heat."""
         uflag = f"--user {android_user_id} " if android_user_id is not None else ""
         self._shell(
             serial,
-            f"settings put global stay_on_while_plugged_in 0 2>/dev/null; "
+            f"settings put global stay_on_while_plugged_in 7 2>/dev/null; "
             f"settings {uflag}put system screen_brightness_mode 0 2>/dev/null; "
             f"settings {uflag}put system screen_brightness 1 2>/dev/null; "
-            f"settings {uflag}put system screen_off_timeout 15000 2>/dev/null; "
-            f"settings {uflag}put secure doze_always_on 0 2>/dev/null || true",
+            f"settings {uflag}put system screen_off_timeout 2147483647 2>/dev/null; "
+            f"settings {uflag}put secure lock_screen_lock_after_timeout 2147483647 2>/dev/null; "
+            f"settings {uflag}put secure doze_always_on 0 2>/dev/null; "
+            f"settings {uflag}put secure wake_gesture_enabled 0 2>/dev/null || true",
             timeout=15,
         )
+        if power_off:
+            self.set_display_power(serial, on=False)
 
     def nudge_photos_foreground(self, serial: str, acc: AccountProfile) -> None:
-        self._apply_low_heat_display(serial, android_user_id=acc.android_user_id)
+        self._apply_low_heat_display(serial, android_user_id=acc.android_user_id, power_off=False)
         self._shell(serial, "input keyevent KEYCODE_WAKEUP")
-        time.sleep(0.8)
+        time.sleep(0.5)
+        self.set_display_power(serial, on=False)
         self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id)
-        time.sleep(2.5)
-        self._shell(serial, "input keyevent KEYCODE_SLEEP")
+        time.sleep(2.0)
+        if not self.set_display_power(serial, on=False):
+            self._shell(serial, "input keyevent KEYCODE_SLEEP")
 
     def pause_photos_for_cooling(self, serial: str, android_user_id: int = 0) -> None:
         self._shell(serial, f"am force-stop --user {android_user_id} {PHOTOS_PKG} 2>/dev/null || true")
-        self._apply_low_heat_display(serial, android_user_id=android_user_id)
-        self._shell(serial, "input keyevent KEYCODE_SLEEP")
+        self._apply_low_heat_display(serial, android_user_id=android_user_id, power_off=True)
 
     def get_photos_uid(self, serial: str, android_user_id: int = 0) -> int | None:
         _, out, _ = self._shell(serial, f"dumpsys package {PHOTOS_PKG} | grep -m1 'userId='")
@@ -971,10 +995,11 @@ class AdbController:
         return False
 
     def unlock_screen(self, serial: str, pin: str = "") -> tuple[bool, str]:
-        """Wake display at minimum brightness and unlock swipe or PIN lockscreen. Strictly redacts PIN and NEVER persists PIN-stage UI dumps."""
-        self._apply_low_heat_display(serial)
+        """Unlock swipe or PIN lockscreen with OLED physically powered off (scrcpy mode) to prevent display heat."""
+        self._apply_low_heat_display(serial, power_off=False)
         self._shell(serial, "input keyevent KEYCODE_WAKEUP")
-        time.sleep(1.0)
+        time.sleep(0.8)
+        self.set_display_power(serial, on=False)
         if not self._is_keyguard_locked(serial):
             return True, "already_unlocked"
 
@@ -1402,7 +1427,7 @@ class AdbController:
             try:
                 self._shell(serial, "input keyevent KEYCODE_HOME")
                 time.sleep(0.5)
-                self._shell(serial, "settings put system screen_brightness 1 2>/dev/null || true")
-                self._shell(serial, "input keyevent KEYCODE_SLEEP")
+                if not self.set_display_power(serial, on=False):
+                    self._shell(serial, "input keyevent KEYCODE_SLEEP")
             except Exception:
                 pass

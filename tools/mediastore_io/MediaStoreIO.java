@@ -11,9 +11,25 @@ import java.security.MessageDigest;
  * Usage (via app_process):
  *   CLASSPATH=/data/local/tmp/mediastore_io.jar app_process /system/bin MediaStoreIO write <uid> <uri> <src_path>
  *   CLASSPATH=/data/local/tmp/mediastore_io.jar app_process /system/bin MediaStoreIO sha256 <uid> <uri>
+ *   CLASSPATH=/data/local/tmp/mediastore_io.jar app_process /system/bin MediaStoreIO display <0|2>
  */
 public final class MediaStoreIO {
     private static final String CALLING_PKG = "com.android.shell";
+
+    private static void setDisplayPowerMode(int mode) throws Exception {
+        Class<?> scCls = Class.forName("android.view.SurfaceControl");
+        Class<?> iBinderCls = Class.forName("android.os.IBinder");
+        Object token;
+        try {
+            token = scCls.getMethod("getInternalDisplayToken").invoke(null);
+        } catch (NoSuchMethodException ignored) {
+            token = scCls.getMethod("getBuiltInDisplay", int.class).invoke(null, 0);
+        }
+        if (token == null) {
+            throw new IllegalStateException("Could not obtain internal display token");
+        }
+        scCls.getMethod("setDisplayPowerMode", iBinderCls, int.class).invoke(null, token, mode);
+    }
 
     private static Object getActivityManager() throws Exception {
         Class<?> amCls = Class.forName("android.app.ActivityManager");
@@ -59,8 +75,14 @@ public final class MediaStoreIO {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length >= 2 && "display".equals(args[0])) {
+            int mode = Integer.parseInt(args[1]);
+            setDisplayPowerMode(mode);
+            System.out.println("DISPLAY_MODE " + mode);
+            return;
+        }
         if (args.length < 3) {
-            System.err.println("Usage: MediaStoreIO <write|sha256> <userId> <uri> [srcFile]");
+            System.err.println("Usage: MediaStoreIO <write|sha256|display> ...");
             System.exit(2);
         }
         String op = args[0];
