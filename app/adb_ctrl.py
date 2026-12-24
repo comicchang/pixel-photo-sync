@@ -1268,15 +1268,27 @@ class AdbController:
                 result["detail"] = "Google Photos unavailable or failed UI dump"
                 return result
 
-            for _ in range(2):
+            for _ in range(3):
                 if self._has_node(root, r"account_particle_disc|selected_account_disc|og_apd_internal_image_view"):
                     break
-                self._shell(serial, "input keyevent KEYCODE_BACK")
-                time.sleep(1.5)
+                ok_neg, info_neg = self._find_and_tap(
+                    serial,
+                    root,
+                    res_id_pattern=r"negative_button|dismiss_button|skip_button",
+                    text_pattern=r"^(以后再说|暂不|不了|跳过|Not now|No thanks|Skip|Dismiss)$",
+                    clickable_only=True,
+                    allowed_packages=(PHOTOS_PKG,),
+                )
+                if ok_neg:
+                    log.info("[%s] Dismissed Google Photos promo dialog: %s", acc.name, info_neg)
+                    time.sleep(2.0)
+                else:
+                    self._shell(serial, "input keyevent KEYCODE_BACK")
+                    time.sleep(1.5)
                 new_root = self._dump_ui_xml(serial, dump_path)
                 if new_root is None:
                     result["outcome"] = "ui_dump_failed"
-                    result["detail"] = "Failed to refresh UI dump after KEYCODE_BACK (refusing stale tap)"
+                    result["detail"] = "Failed to refresh UI dump after dismissing dialog/back (refusing stale tap)"
                     return result
                 root = new_root
 
