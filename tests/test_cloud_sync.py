@@ -1568,9 +1568,11 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(err, "")
 
     def test_empty_adb_server_socket_env_is_stripped_for_local_usb(self) -> None:
+        from dataclasses import replace
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = _make_test_config(root, (_make_account(root),))
+            cfg = replace(_make_test_config(root, (_make_account(root),)), adb_server_socket="")
             adb = AdbController(cfg)
             with patch.dict(os.environ, {"ADB_SERVER_SOCKET": ""}):
                 env = adb._base_env()
