@@ -1566,6 +1566,15 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(out, "")
             self.assertEqual(err, "")
 
+    def test_empty_adb_server_socket_env_is_stripped_for_local_usb(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_test_config(root, (_make_account(root),))
+            adb = AdbController(cfg)
+            with patch.dict(os.environ, {"ADB_SERVER_SOCKET": ""}):
+                env = adb._base_env()
+                self.assertNotIn("ADB_SERVER_SOCKET", env)
+
 
 if __name__ == "__main__":
     unittest.main()

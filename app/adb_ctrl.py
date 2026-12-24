@@ -62,6 +62,8 @@ class AdbController:
                 env.pop(acc.pin_env, None)
         if self.cfg.adb_server_socket:
             env["ADB_SERVER_SOCKET"] = self.cfg.adb_server_socket
+        else:
+            env.pop("ADB_SERVER_SOCKET", None)
         return env
 
     def _run(
