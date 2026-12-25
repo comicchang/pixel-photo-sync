@@ -146,6 +146,7 @@ class Dispatcher:
         self._last_tx_sample_ts = 0.0
         self._last_tx_bytes: int | None = None
         self._idle_streak = 0
+        self._tx_active_since_freeup = False
         self._cooling_active = False
         self._pin_fail_streak: dict[str, int] = {}
         self._residual_freeup_ts: dict[str, float] = {}
@@ -215,10 +216,64 @@ class Dispatcher:
                 )
                 log.warning("[%s] Recovered crash-split batch %s -> on_device (%d items)", active["account"], batch_id, len(on_dev_items))
 
+    def _has_other_pending_account(self, current_acc_name: str) -> bool:
+        for acc in self.cfg.enabled_accounts():
+            if acc.name == current_acc_name:
+                continue
+            if self.db.is_paused(acc.name):
+                continue
+            if self.cfg.test_limit > 0 and self.db.get_kv(f"{acc.name}:test_completed", "0") == "1":
+                continue
+            if self.db.count_pending(acc.name) > 0:
+                return True
+        return False
+
+    def _clear_turn_if_account(self, acc_name: str) -> None:
+        if self.db.get_kv("turn_account", "") == acc_name:
+            self.db.set_kv("turn_account", "")
+            self.db.set_kv("turn_started_at", "0")
+
+    def _should_drain_pool(self, acc: AccountProfile, batch_row: object, now: float) -> tuple[bool, str]:
+        if self.cfg.test_limit > 0 or self.cfg.pool_refill_min_bytes <= 0 or acc.transport != "adb":
+            return True, "classic_batch_mode"
+        if self.db.count_pending(acc.name) == 0:
+            return True, "account_pending_empty"
+        if self.cfg.account_turn_hours > 0:
+            turn_acc = self.db.get_kv("turn_account", "")
+            turn_start = float(self.db.get_kv("turn_started_at", "0") or 0.0)
+            if turn_acc != acc.name or turn_start <= 0:
+                turn_start = float(batch_row["created_at"] or now)
+                self.db.set_kv("turn_account", acc.name)
+                self.db.set_kv("turn_started_at", str(turn_start))
+            elapsed = now - turn_start
+            if elapsed >= self.cfg.account_turn_hours * 3600.0 and self._has_other_pending_account(acc.name):
+                return True, f"turn_elapsed({elapsed / 3600.0:.1f}h)"
+        return False, ""
+
     def _pick_next_account(self) -> AccountProfile | None:
         enabled = self.cfg.enabled_accounts()
         if not enabled:
             return None
+        now = time.time()
+        # Sticky account turn in production mode: stay with current account until all pending items finish
+        # OR ACCOUNT_TURN_HOURS elapses (when another account also has pending work).
+        if self.cfg.test_limit == 0:
+            turn_acc_name = self.db.get_kv("turn_account", "")
+            if turn_acc_name:
+                turn_start = float(self.db.get_kv("turn_started_at", "0") or 0.0)
+                turn_acc = next((a for a in enabled if a.name == turn_acc_name), None)
+                if turn_acc is not None and not self.db.is_paused(turn_acc.name) and self.db.count_pending(turn_acc.name) > 0:
+                    turn_expired = (
+                        self.cfg.account_turn_hours > 0
+                        and turn_start > 0
+                        and (now - turn_start) >= self.cfg.account_turn_hours * 3600.0
+                        and self._has_other_pending_account(turn_acc.name)
+                    )
+                    if not turn_expired:
+                        if turn_start <= 0:
+                            self.db.set_kv("turn_started_at", str(now))
+                        return turn_acc
+
         last_acc = self.db.get_kv("last_served_account", "")
         names = [a.name for a in enabled]
         ordered = enabled
@@ -232,6 +287,9 @@ class Dispatcher:
             if self.cfg.test_limit > 0 and self.db.get_kv(f"{acc.name}:test_completed", "0") == "1":
                 continue
             if self.db.count_pending(acc.name) > 0:
+                if self.cfg.test_limit == 0:
+                    self.db.set_kv("turn_account", acc.name)
+                    self.db.set_kv("turn_started_at", str(now))
                 return acc
         return None
 
@@ -482,6 +540,7 @@ class Dispatcher:
                 cooldown_sec=3600,
             )
         # Advance rotation cursor so a blocked account never starves the sibling account
+        self._clear_turn_if_account(acc.name)
         self.db.set_kv("last_served_account", acc.name)
 
     def _step(self) -> None:
@@ -586,6 +645,22 @@ class Dispatcher:
                 else:
                     log.error("[%s] Stuck batch %s has 0 staged and 0 on_device items; awaiting operator abandon-batch.", acc.name, active["batch_id"])
             elif active["status"] == "on_device":
+                # Crash-recovery: if an interrupted sliding-window refill left staged items on an on_device pool, push them first!
+                if acc.transport == "adb":
+                    refill_staged = self.db.get_batch_items(active["batch_id"], statuses=("staged",))
+                    if refill_staged:
+                        for row in refill_staged:
+                            out_name = row["output_name"]
+                            if out_name and acc.staging_dir.is_dir():
+                                final_path = acc.staging_dir / out_name
+                                if not final_path.is_file():
+                                    matches = sorted(acc.staging_dir.glob(f".{out_name}.*.tmp"))
+                                    if matches:
+                                        os.replace(matches[-1], final_path)
+                        self._cleanup_hidden_staging_tmps(acc.staging_dir)
+                        log.warning("[%s] Resuming interrupted pool refill on %s (%d staged item(s))...", acc.name, active["batch_id"], len(refill_staged))
+                        self._push_batch_via_adb(serial, acc, active, is_refill=True)
+                        return
                 self._monitor_on_device_batch(serial, info, acc, active)
             return
 
@@ -611,6 +686,7 @@ class Dispatcher:
         if not ok_prof:
             log.warning("[%s] Cannot activate profile: %s", next_acc.name, prof_reason)
             self._handle_profile_error(next_acc, prof_reason)
+            self._clear_turn_if_account(next_acc.name)
             self.db.set_kv("last_served_account", next_acc.name)
             return
         self._pin_fail_streak[next_acc.name] = 0
@@ -709,7 +785,7 @@ class Dispatcher:
         if not self.db.get_batch_items(batch_id, statuses=("staged",)) and not remaining:
             self._finalize_batch(acc, batch_id, "staging_only_cleared")
 
-    def _push_batch_via_adb(self, serial: str, acc: AccountProfile, batch_row: object) -> None:
+    def _push_batch_via_adb(self, serial: str, acc: AccountProfile, batch_row: object, is_refill: bool = False) -> None:
         batch_id = batch_row["batch_id"]
         ok_prof, prof_reason = self.adb.ensure_profile_active(serial, acc)
         if not ok_prof:
@@ -717,7 +793,8 @@ class Dispatcher:
             return
         self._pin_fail_streak[acc.name] = 0
 
-        self.db.update_batch(batch_id, status="pushing")
+        if not is_refill:
+            self.db.update_batch(batch_id, status="pushing")
         items = self.db.get_batch_items(batch_id, statuses=("staged",))
         existing_on_device = self.adb.list_device_sync_files(
             serial,
@@ -755,7 +832,11 @@ class Dispatcher:
                     self._push_fail_streak[batch_id] = fails
                     log.error("[%s] Push error for %s (streak=%d): %s", acc.name, out_name, fails, exc)
                     if fails >= 5:
-                        self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {str(exc)[:120]}", self.cfg))
+                        if is_refill:
+                            log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
+                            self._push_fail_streak.pop(batch_id, None)
+                        else:
+                            self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {str(exc)[:120]}", self.cfg))
                         self.notifier.send(
                             f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] ADB 推送连续失败</b>\n"
                             f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(out_name)}</code> 连续失败 {fails} 次：<code>{esc(str(exc)[:180])}</code>。",
@@ -767,6 +848,9 @@ class Dispatcher:
             expected_hashes[out_name] = sha256_file(local_file)
 
         if not pushed_names:
+            if is_refill:
+                log.warning("[%s] Pool refill on %s had 0 pushable staged files; preserving active on_device pool.", acc.name, batch_id)
+                return
             log.error("[%s] Batch %s had 0 pushable staged files; abandoning batch (refusing false on_device/test_completed).", acc.name, batch_id)
             self.db.abandon_batch(batch_id, reason="no_staged_files_available_to_push")
             self.notifier.send(
@@ -788,9 +872,11 @@ class Dispatcher:
             log.error("[%s] SHA-256 verification tool failed on device (streak=%d); refusing fail-open on_device.", acc.name, fails)
             if fails >= 5:
                 self._push_fail_streak.pop(batch_id, None)
-                _remove_staging_files(acc.staging_dir, pushed_names)
-                self.db.abandon_batch(batch_id, reason=f"sha256_verify_failed_{fails}")
-                self.db.set_kv("last_served_account", acc.name)
+                if not is_refill:
+                    _remove_staging_files(acc.staging_dir, pushed_names)
+                    self.db.abandon_batch(batch_id, reason=f"sha256_verify_failed_{fails}")
+                    self._clear_turn_if_account(acc.name)
+                    self.db.set_kv("last_served_account", acc.name)
             self.notifier.send(
                 f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 设备端 SHA-256 校验失败</b>：批次 <code>{esc(batch_id)}</code> 无法校验文件完整性（连续 {fails} 次），已拒绝盲目放行。",
                 dedup_key=f"hash_verify_err_{batch_id}",
@@ -822,11 +908,13 @@ class Dispatcher:
                 log.error("[%s] SHA-256 still mismatched or unavailable after retry (streak=%d)", acc.name, fails)
                 if fails >= 5:
                     self._push_fail_streak.pop(batch_id, None)
-                    _remove_staging_files(acc.staging_dir, pushed_names)
-                    self.db.abandon_batch(batch_id, reason=f"sha256_mismatch_{fails}")
-                    self.db.set_kv("last_served_account", acc.name)
+                    if not is_refill:
+                        _remove_staging_files(acc.staging_dir, pushed_names)
+                        self.db.abandon_batch(batch_id, reason=f"sha256_mismatch_{fails}")
+                        self._clear_turn_if_account(acc.name)
+                        self.db.set_kv("last_served_account", acc.name)
                     self.notifier.send(
-                        f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 连续 SHA-256 校验不匹配</b>：批次 <code>{esc(batch_id)}</code> 已连续失败 {fails} 次，已释放槽位待排查。",
+                        f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 连续 SHA-256 校验不匹配</b>：批次 <code>{esc(batch_id)}</code> 已连续失败 {fails} 次，已暂停本轮放行待排查。",
                         dedup_key=f"hash_mismatch_{batch_id}",
                         cooldown_sec=3600,
                     )
@@ -837,12 +925,22 @@ class Dispatcher:
         self.adb.nudge_photos_foreground(serial, acc)
 
         via_label = "USB-ADB + SHA-256" if acc.android_user_id == 0 else f"USB-ADB MediaStore (user {acc.android_user_id}) + SHA-256"
-        self._mark_batch_on_device(serial, acc, batch_row, pushed_names, via_label)
+        self._mark_batch_on_device(serial, acc, batch_row, pushed_names, via_label, is_refill=is_refill)
 
-    def _mark_batch_on_device(self, serial: str, acc: AccountProfile, batch_row: object, output_names: list[str], via: str) -> None:
+    def _mark_batch_on_device(
+        self,
+        serial: str,
+        acc: AccountProfile,
+        batch_row: object,
+        output_names: list[str],
+        via: str,
+        is_refill: bool = False,
+    ) -> None:
         batch_id = batch_row["batch_id"]
         moved = self.db.mark_batch_items_on_device_by_output(batch_id, output_names)
         if moved == 0:
+            if is_refill:
+                return
             log.error("[%s] Batch %s had 0 items transitioned to on_device; abandoning instead of creating empty monitor.", acc.name, batch_id)
             self.db.abandon_batch(batch_id, reason="zero_items_marked_on_device")
             return
@@ -850,10 +948,37 @@ class Dispatcher:
         for stray in self.db.get_batch_items(batch_id, statuses=("staged",)):
             self.db.mark_item_failed(stray["id"], "Stray staged item not included in delivered output set", batch_id=batch_id)
         now = time.time()
+        pool_items = self.db.get_batch_items(batch_id, statuses=("on_device",))
+        pool_bytes = sum(int(r["output_size"] or 0) for r in pool_items)
+        if is_refill:
+            self.db.update_batch(
+                batch_id,
+                status="on_device",
+                item_count=len(pool_items),
+                total_bytes=pool_bytes,
+                pushed_at=now,
+                freeup_attempts=0,
+                note=f"pool_refilled(+{moved}, active={len(pool_items)}/{_fmt_mb(pool_bytes)})",
+            )
+            self._last_tx_sample_ts = now
+            self._last_tx_bytes = self.adb.get_photos_tx_bytes(serial, android_user_id=acc.android_user_id)
+            self._idle_streak = 0
+            log.info(
+                "[%s] Pool %s refilled +%d file(s) via %s -> active pool=%d file(s), %s.",
+                acc.name,
+                batch_id,
+                moved,
+                via,
+                len(pool_items),
+                _fmt_mb(pool_bytes),
+            )
+            return
+
         self.db.update_batch(batch_id, status="on_device", pushed_at=now, freeup_attempts=0, freeup_executed_at=None, note=f"delivered_via:{via}")
         self._last_tx_sample_ts = now
         self._last_tx_bytes = self.adb.get_photos_tx_bytes(serial, android_user_id=acc.android_user_id)
         self._idle_streak = 0
+        self._tx_active_since_freeup = False
         log.info("[%s] Batch %s delivered via %s (%d files, %s).", acc.name, batch_id, via, moved, _fmt_mb(batch_row["total_bytes"]))
         if self.cfg.test_limit > 0:
             self.notifier.send(
@@ -863,6 +988,105 @@ class Dispatcher:
                 dedup_key=f"test_pushed_{batch_id}",
                 cooldown_sec=3600,
             )
+
+    def _refill_on_device_pool(self, serial: str, info: DeviceInfo, acc: AccountProfile, batch_row: object) -> bool:
+        """
+        Dynamic sliding-window pool maintainer:
+        When an active on_device pool drops below BATCH_MAX_BYTES by >= POOL_REFILL_MIN_BYTES
+        (and the account's turn is still active with pending items), stage & push newest-first items
+        directly into the active pool to top it back up to ~BATCH_MAX_BYTES without waiting for empty!
+        """
+        batch_id = batch_row["batch_id"]
+        if batch_row["status"] != "on_device" or info.free_mb < 0:
+            return False
+        avail_budget_mb = info.free_mb - self.cfg.min_device_free_mb
+        if avail_budget_mb < 256:
+            return False
+        avail_budget_bytes = avail_budget_mb * 1024 * 1024
+
+        on_dev_items = self.db.get_batch_items(batch_id, statuses=("on_device",))
+        cur_bytes = sum(int(r["output_size"] or 0) for r in on_dev_items)
+        cur_count = len(on_dev_items)
+        pool_deficit_bytes = min(self.cfg.batch_max_bytes - cur_bytes, avail_budget_bytes)
+        pool_deficit_files = self.cfg.batch_max_files - cur_count
+        if pool_deficit_bytes < self.cfg.pool_refill_min_bytes or pool_deficit_files <= 0:
+            return False
+        if not _is_source_mounted(acc):
+            log.error("[%s] Source %s unmounted during pool refill; skipping refill fail-closed.", acc.name, acc.source_root)
+            return False
+
+        items = self.db.select_pending_items(
+            account=acc.name,
+            max_bytes=pool_deficit_bytes,
+            max_files=pool_deficit_files,
+            curated_test_limit=0,
+            hard_max_bytes=avail_budget_bytes,
+        )
+        if not items:
+            return False
+
+        acc.staging_dir.mkdir(parents=True, exist_ok=True)
+        log.info(
+            "[%s] Sliding-window pool refill on %s: current=%d/%s, topping up +%d candidate(s) (deficit=%s, dev_free=%dMB)...",
+            acc.name,
+            batch_id,
+            cur_count,
+            _fmt_mb(cur_bytes),
+            len(items),
+            _fmt_mb(pool_deficit_bytes),
+            info.free_mb,
+        )
+
+        staged_count = 0
+        staged_bytes = 0
+        with exiftool.ExifToolHelper() as et:
+            for row in items:
+                if not self.running:
+                    break
+                tmp_path_str = ""
+                try:
+                    out_name, out_size, stage_meta = stage_item(
+                        et=et,
+                        source_root=acc.source_root,
+                        work_dir=self.cfg.work_dir,
+                        staging_dir=acc.staging_dir,
+                        item_type=row["item_type"],
+                        rel_path=row["rel_path"],
+                        paired_video_rel=row["paired_video_rel"],
+                        defer_publish=True,
+                    )
+                    tmp_path_str = str(stage_meta.get("tmp_path") or "")
+                    self.db.mark_item_staged(row["id"], batch_id, out_name, out_size)
+                    if tmp_path_str:
+                        os.replace(tmp_path_str, acc.staging_dir / out_name)
+                        tmp_path_str = ""
+                    staged_count += 1
+                    staged_bytes += out_size
+                    if staged_bytes >= pool_deficit_bytes:
+                        break
+                except BatchNotActiveError as exc:
+                    if tmp_path_str:
+                        Path(tmp_path_str).unlink(missing_ok=True)
+                    log.warning("[%s] Pool %s closed externally during refill (%s).", acc.name, batch_id, exc)
+                    return False
+                except FileNotFoundError as exc:
+                    if tmp_path_str:
+                        Path(tmp_path_str).unlink(missing_ok=True)
+                    if not _is_source_mounted(acc):
+                        log.error("[%s] Source unmounted mid-refill (%s); aborting refill!", acc.name, exc)
+                        break
+                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), missing=True, batch_id=batch_id)
+                except Exception as exc:
+                    if tmp_path_str:
+                        Path(tmp_path_str).unlink(missing_ok=True)
+                    log.error("[%s] Failed staging refill item %s: %s", acc.name, row["rel_path"], exc)
+                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), batch_id=batch_id)
+
+        if staged_count == 0:
+            return False
+
+        self._push_batch_via_adb(serial, acc, batch_row, is_refill=True)
+        return True
 
     def _get_remaining_output_names(self, serial: str, acc: AccountProfile) -> set[str] | None:
         if acc.transport == "adb":
@@ -1005,6 +1229,15 @@ class Dispatcher:
             self._finalize_batch(acc, batch_id, "cleared", serial=serial)
             return
 
+        # Sliding-window pool top-up: if active pool has >= POOL_REFILL_MIN_BYTES room and account's turn is active,
+        # immediately refill back up to BATCH_MAX_BYTES (~5 GB) without waiting for full drain!
+        draining, drain_reason = self._should_drain_pool(acc, batch_row, now)
+        if not draining and batch_row["status"] == "on_device":
+            if self._refill_on_device_pool(serial, info, acc, batch_row):
+                return
+        elif draining and drain_reason.startswith("turn_elapsed"):
+            log.info("[%s] Sticky turn elapsed (%s); draining remaining %d item(s) before rotating accounts.", acc.name, drain_reason, len(remaining_items))
+
         if not info.wifi_connected:
             log.warning("[%s] Pixel 1 has no active network/Wi-Fi; waiting...", acc.name)
             self.notifier.send(
@@ -1038,6 +1271,7 @@ class Dispatcher:
                         self.adb.nudge_photos_foreground(serial, acc)
                 else:
                     self._idle_streak = 0
+                    self._tx_active_since_freeup = True
             else:
                 # Fail-safe (P1-4): when tx counter is unreadable on Android 10, NEVER assume idle!
                 # Rely on the gentle periodic_freeup_sec cadence instead of hammering Free up space.
@@ -1124,24 +1358,31 @@ class Dispatcher:
 
         if freeup_confirmed and total_cleared_now > 0:
             attempts = 0
+        elif res["outcome"] == "nothing_to_free_up" and self._tx_active_since_freeup:
+            log.info("[%s] Free up space reported nothing ready while upload TX was active; keeping attempts=%d.", acc.name, attempts)
         else:
             attempts += 1
+        self._tx_active_since_freeup = False
 
         still_left = self.db.get_batch_items(batch_id, statuses=("on_device",))
         if not still_left:
             self._finalize_batch(acc, batch_id, res["outcome"], serial=serial)
             return
 
+        still_bytes = sum(int(r["output_size"] or 0) for r in still_left)
         new_status = "stuck" if attempts >= self.cfg.max_stuck_freeup_attempts else "on_device"
         # Consume authorization token for surviving files after settlement deadline (zero lingering fail-open window!)
-        self.db.update_batch(
-            batch_id,
-            status=new_status,
-            last_freeup_at=now,
-            freeup_executed_at=None,
-            freeup_attempts=attempts,
-            note=_scrub_pin_text(f"{res['outcome']}: {res['detail'][:120]}", self.cfg),
-        )
+        update_fields: dict[str, object] = {
+            "status": new_status,
+            "last_freeup_at": now,
+            "freeup_executed_at": None,
+            "freeup_attempts": attempts,
+            "note": _scrub_pin_text(f"{res['outcome']}: {res['detail'][:120]}", self.cfg),
+        }
+        if self.cfg.test_limit == 0:
+            update_fields["item_count"] = len(still_left)
+            update_fields["total_bytes"] = still_bytes
+        self.db.update_batch(batch_id, **update_fields)
         if new_status == "stuck":
             sample_names = ", ".join(r["output_name"] or r["rel_path"] for r in still_left[:5])
             self.notifier.send(

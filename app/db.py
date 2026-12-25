@@ -458,13 +458,13 @@ class ProgressDB:
         cur = self.conn.execute(
             "UPDATE items SET status='staged', batch_id=?, output_name=?, output_size=?, error_msg=NULL, updated_at=? "
             "WHERE id=? AND status IN ('pending', 'failed') "
-            "AND EXISTS (SELECT 1 FROM batches WHERE batch_id=? AND status IN ('preparing', 'staged', 'pushing'))",
+            "AND EXISTS (SELECT 1 FROM batches WHERE batch_id=? AND status IN ('preparing', 'staged', 'pushing', 'on_device'))",
             (batch_id, output_name, output_size, time.time(), item_id, batch_id),
         )
         self.conn.commit()
         if cur.rowcount != 1:
             b = self.conn.execute("SELECT status FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
-            if b is None or b["status"] not in ("preparing", "staged", "pushing"):
+            if b is None or b["status"] not in ("preparing", "staged", "pushing", "on_device"):
                 raise BatchNotActiveError(
                     f"Batch {batch_id} is no longer active (status={b['status'] if b else 'missing'}); refusing to stage item {item_id}"
                 )

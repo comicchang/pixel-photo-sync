@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,8 @@ def _make_test_config(root: Path, accounts: tuple[AccountProfile, ...]) -> Confi
         stability_seconds=120,
         batch_max_bytes=2 * 1024**3,
         batch_max_files=200,
+        pool_refill_min_bytes=0,
+        account_turn_hours=12.0,
         min_device_free_mb=4096,
         max_battery_temp_c=42.0,
         resume_battery_temp_c=36.0,
@@ -1740,6 +1743,139 @@ class TestRedTeamRegressions(unittest.TestCase):
                  patch("time.sleep"):
                 fb_safe = adb._native_delete_from_device_in_camera("S1", acc, root / "ui.xml", expected_fg_uid=10)
             self.assertEqual(fb_safe["outcome"], "nothing_to_free_up")
+
+    def test_sliding_window_5gb_pool_refill_and_turn_drain(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc1 = _make_account(root, "alice", uid=0, transport="adb")
+            acc2 = _make_account(root, "bob", uid=10, transport="adb")
+            for a in (acc1, acc2):
+                (a.source_root / "2026").mkdir(parents=True, exist_ok=True)
+            # Create 3 real source files on acc1 (each 10 MB simulated via small bytes + mocked output sizes, or real 1 KB files with small pool thresholds)
+            f_old = acc1.source_root / "2026" / "IMG_1.JPG"
+            f_new1 = acc1.source_root / "2026" / "IMG_2.JPG"
+            f_new2 = acc1.source_root / "2026" / "IMG_3.JPG"
+            f_old.write_bytes(b"a" * 2048)
+            f_new1.write_bytes(b"b" * 2048)
+            f_new2.write_bytes(b"c" * 2048)
+            (acc2.source_root / "2026" / "IMG_Y.JPG").write_bytes(b"y" * 2048)
+
+            cfg = replace(
+                _make_test_config(root, (acc1, acc2)),
+                test_limit=0,
+                batch_max_bytes=5000,       # 5 KB simulated 5 GB pool
+                batch_max_files=100,
+                pool_refill_min_bytes=1500, # 1.5 KB simulated refill threshold
+                account_turn_hours=12.0,
+            )
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "2026/IMG_1.JPG", "photo", 2048, 1700000100.0)
+            disp.db.upsert_discovered("alice", "2026/IMG_2.JPG", "photo", 2048, 1700000200.0)
+            disp.db.upsert_discovered("alice", "2026/IMG_3.JPG", "photo", 2048, 1700000300.0)
+            disp.db.upsert_discovered("bob", "2026/IMG_Y.JPG", "photo", 2048, 1700000400.0)
+            disp.db.commit()
+
+            # Simulate an active on_device batch with 1 item (2048B) -> deficit 2952B >= 1500B -> MUST top up with newest IMG_3!
+            id1 = disp.db.conn.execute("SELECT id FROM items WHERE rel_path='2026/IMG_1.JPG'").fetchone()["id"]
+            disp.db.create_batch("alice-POOL1", "alice")
+            disp.db.mark_item_staged(id1, "alice-POOL1", "2026_IMG_1_aa.jpg", 2048)
+            disp.db.mark_batch_items_on_device_by_output("alice-POOL1", ["2026_IMG_1_aa.jpg"])
+            disp.db.update_batch("alice-POOL1", status="on_device", item_count=1, total_bytes=2048, pushed_at=time.time() - 10)
+            disp.db.set_kv("turn_account", "alice")
+            disp.db.set_kv("turn_started_at", str(time.time() - 600))
+
+            class DummyET:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            pushed_calls: list[str] = []
+
+            def fake_push(_serial, _dir, _local, remote_name, android_user_id=0, replace_existing=False):
+                pushed_calls.append(remote_name)
+
+            dev_info = DeviceInfo(
+                serial="S1", state="ready", model="Pixel XL", device="marlin", android_release="10",
+                free_mb=12000, battery_level=100, battery_temp_c=24.0, plugged=True, wifi_connected=True, current_user_id=0,
+            )
+            with patch("exiftool.ExifToolHelper", return_value=DummyET()), \
+                 patch.object(disp.adb, "ensure_profile_active", return_value=(True, "user_0_ready")), \
+                 patch.object(disp.adb, "list_device_sync_files", return_value={"2026_IMG_1_aa.jpg"}), \
+                 patch.object(disp.adb, "push_file", side_effect=fake_push), \
+                 patch.object(disp.adb, "verify_pushed_hashes", return_value=[]), \
+                 patch.object(disp.adb, "register_media_batch"), \
+                 patch.object(disp.adb, "nudge_photos_foreground"), \
+                 patch.object(disp.adb, "get_photos_tx_bytes", return_value=1000):
+                disp._monitor_on_device_batch("S1", dev_info, acc1, disp.db.get_active_batch())
+
+            # IMG_3 (newest, 2048B) should have been topped up into the same pool -> 2 on_device items (~4096B <= 5000B)!
+            self.assertEqual(len(pushed_calls), 1)
+            self.assertIn("IMG_3", pushed_calls[0])
+            on_dev = disp.db.get_batch_items("alice-POOL1", statuses=("on_device",))
+            self.assertEqual(len(on_dev), 2)
+
+            # Now simulate turn elapsed (13h > 12h) with bob pending -> MUST NOT refill IMG_2 (drains cleanly)!
+            disp.db.set_kv("turn_started_at", str(time.time() - 13 * 3600))
+            draining, reason = disp._should_drain_pool(acc1, disp.db.get_active_batch(), time.time())
+            self.assertTrue(draining)
+            self.assertIn("turn_elapsed", reason)
+            disp.db.close()
+
+    def test_sticky_account_turn_and_active_tx_prevents_false_stuck(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc1 = _make_account(root, "alice", uid=0, transport="adb")
+            acc2 = _make_account(root, "bob", uid=10, transport="adb")
+            cfg = replace(
+                _make_test_config(root, (acc1, acc2)),
+                test_limit=0,
+                account_turn_hours=12.0,
+                max_stuck_freeup_attempts=2,
+            )
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "2026/IMG_1.JPG", "photo", 1000, 1700000100.0)
+            disp.db.upsert_discovered("bob", "2026/IMG_2.JPG", "photo", 1000, 1700000200.0)
+            disp.db.commit()
+
+            # 1) Sticky turn stays on alice even after last_served_account='alice' while within 12h turn!
+            self.assertEqual(disp._pick_next_account().name, "alice")
+            disp.db.set_kv("last_served_account", "alice")
+            self.assertEqual(disp._pick_next_account().name, "alice")
+
+            # 2) Once 12h turn expires and bob has pending items -> rotates cleanly to bob!
+            disp.db.set_kv("turn_started_at", str(time.time() - 13 * 3600))
+            self.assertEqual(disp._pick_next_account().name, "bob")
+
+            # 3) Active TX traffic during nothing_to_free_up does NOT increment freeup_attempts!
+            id2 = disp.db.conn.execute("SELECT id FROM items WHERE account='bob'").fetchone()["id"]
+            disp.db.create_batch("bob-B500", "bob")
+            disp.db.mark_item_staged(id2, "bob-B500", "IMG_2_aa.jpg", 1000)
+            disp.db.mark_batch_items_on_device_by_output("bob-B500", ["IMG_2_aa.jpg"])
+            disp.db.update_batch(
+                "bob-B500",
+                status="on_device",
+                item_count=1,
+                total_bytes=1000,
+                pushed_at=time.time() - 2000,
+                last_freeup_at=time.time() - 2000,
+                freeup_attempts=1,
+            )
+            disp._tx_active_since_freeup = True
+            disp._last_tx_sample_ts = time.time()
+            dev_info = DeviceInfo(
+                serial="S1", state="ready", model="Pixel XL", device="marlin", android_release="10",
+                free_mb=12000, battery_level=100, battery_temp_c=24.0, plugged=True, wifi_connected=True, current_user_id=10,
+            )
+            with patch.object(disp.adb, "list_device_sync_files", return_value={"IMG_2_aa.jpg"}), \
+                 patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "nothing_to_free_up", "detail": "still uploading"}):
+                disp._monitor_on_device_batch("S1", dev_info, acc2, disp.db.get_active_batch())
+            b = disp.db.get_active_batch()
+            self.assertEqual(b["status"], "on_device")
+            self.assertEqual(b["freeup_attempts"], 1)
+            disp.db.close()
 
 
 if __name__ == "__main__":

@@ -49,6 +49,8 @@ class Config:
     stability_seconds: int
     batch_max_bytes: int
     batch_max_files: int
+    pool_refill_min_bytes: int
+    account_turn_hours: float
     min_device_free_mb: int
     max_battery_temp_c: float
     resume_battery_temp_c: float
@@ -193,8 +195,10 @@ class Config:
             db_path=Path(os.getenv("DB_PATH", str(data_dir / "progress.db"))),
             logs_dir=data_dir / "logs",
             stability_seconds=int(os.getenv("STABILITY_SECONDS", "120")),
-            batch_max_bytes=int(os.getenv("BATCH_MAX_BYTES", str(2147483648))),
-            batch_max_files=int(os.getenv("BATCH_MAX_FILES", "2000")),
+            batch_max_bytes=int(os.getenv("BATCH_MAX_BYTES", str(5368709120))),
+            batch_max_files=int(os.getenv("BATCH_MAX_FILES", "3000")),
+            pool_refill_min_bytes=int(os.getenv("POOL_REFILL_MIN_BYTES", str(1073741824))),
+            account_turn_hours=float(os.getenv("ACCOUNT_TURN_HOURS", "12")),
             min_device_free_mb=int(os.getenv("MIN_DEVICE_FREE_MB", "4096")),
             max_battery_temp_c=max_temp,
             resume_battery_temp_c=resume_temp,
@@ -209,7 +213,7 @@ class Config:
             upload_idle_windows=int(os.getenv("UPLOAD_IDLE_WINDOWS", "3")),
             upload_idle_threshold_bytes=int(os.getenv("UPLOAD_IDLE_THRESHOLD_BYTES", "262144")),
             periodic_freeup_sec=int(os.getenv("PERIODIC_FREEUP_SEC", "1200")),
-            max_stuck_freeup_attempts=int(os.getenv("MAX_STUCK_FREEUP_ATTEMPTS", "6")),
+            max_stuck_freeup_attempts=int(os.getenv("MAX_STUCK_FREEUP_ATTEMPTS", "12")),
             tg_relay_url=os.getenv("TG_RELAY_URL", "http://192.0.2.20:8877/v1/send").strip(),
             tg_thread_id=thread_id,
             tg_enabled=_env_bool("TG_ENABLED", True),

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import exiftool
@@ -26,7 +27,14 @@ def cmd_status(cfg: Config, db: ProgressDB) -> None:
     print("=== Pixel Photo Sync (Multi-Account / Multi-Profile) ===")
     print(f"Global paused  : {db.is_paused()}")
     print(f"Test limit     : {cfg.test_limit} (per account)")
-    print(f"Last rotated   : {db.get_kv('last_served_account', '(none)')}")
+    turn_acc = db.get_kv("turn_account", "") or "(none)"
+    turn_start = float(db.get_kv("turn_started_at", "0") or 0.0)
+    turn_elapsed = f"{(time.time() - turn_start) / 3600.0:.1f}h" if turn_start > 0 and turn_acc != "(none)" else "-"
+    turn_cap = f"{cfg.account_turn_hours:.1f}h" if cfg.account_turn_hours > 0 else "until-empty"
+    print(
+        f"Pool / Turn    : target={_fmt_size(cfg.batch_max_bytes)} (refill>={_fmt_size(cfg.pool_refill_min_bytes)}) | "
+        f"turn={turn_acc} ({turn_elapsed}/{turn_cap}) | last={db.get_kv('last_served_account', '(none)')}"
+    )
 
     for acc in cfg.accounts:
         s = db.get_account_summary(acc.name)
