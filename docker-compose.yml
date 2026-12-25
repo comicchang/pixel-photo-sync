@@ -15,6 +15,7 @@ services:
     device_cgroup_rules:
       - "c 189:* rwm"
     volumes:
+      # Replace with your read-only NAS photo directories (NEVER remove :ro)
       - /volume1/homes/alice/Photos:/sources/alice:ro
       - /volume1/homes/bob/Photos:/sources/bob:ro
       - /dev/bus/usb:/dev/bus/usb

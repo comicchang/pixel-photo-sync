@@ -2,10 +2,11 @@ FROM python:3.12-slim-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    TZ=Asia/Shanghai
+    TZ=UTC
 
-ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+# Optional regional mirror overrides (empty by default -> official Debian & PyPI)
+ARG APT_MIRROR=""
+ARG PIP_INDEX_URL=""
 
 RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
       sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
@@ -25,7 +26,11 @@ RUN git clone https://github.com/PetrVys/MotionPhoto2.git /opt/motionphoto2 \
     && git checkout "${MOTIONPHOTO2_COMMIT}" \
     && rm -rf /opt/motionphoto2/.git
 
-RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" lxml==5.3.1 PyExifTool==0.5.6
+RUN if [ -n "${PIP_INDEX_URL}" ]; then \
+      pip install --no-cache-dir -i "${PIP_INDEX_URL}" lxml==5.3.1 PyExifTool==0.5.6; \
+    else \
+      pip install --no-cache-dir lxml==5.3.1 PyExifTool==0.5.6; \
+    fi
 
 WORKDIR /app
 COPY app /app/app

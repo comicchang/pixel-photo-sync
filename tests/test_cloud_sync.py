@@ -132,7 +132,7 @@ class TestRedTeamRegressions(unittest.TestCase):
             conn.close()
             db = ProgressDB(db_path)
             row = db.conn.execute("SELECT account, has_motion FROM items WHERE rel_path='a.heic'").fetchone()
-            self.assertEqual(row["account"], "alice")
+            self.assertEqual(row["account"], "primary")
             self.assertEqual(row["has_motion"], 1)
             db.close()
 

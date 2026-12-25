@@ -23,7 +23,7 @@ PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    account TEXT NOT NULL DEFAULT 'alice',
+    account TEXT NOT NULL DEFAULT 'primary',
     rel_path TEXT NOT NULL,
     item_type TEXT NOT NULL,
     has_motion INTEGER NOT NULL DEFAULT 0,
@@ -52,7 +52,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_items_batch_output
 
 CREATE TABLE IF NOT EXISTS batches (
     batch_id TEXT PRIMARY KEY,
-    account TEXT NOT NULL DEFAULT 'alice',
+    account TEXT NOT NULL DEFAULT 'primary',
     status TEXT NOT NULL,
     item_count INTEGER NOT NULL DEFAULT 0,
     total_bytes INTEGER NOT NULL DEFAULT 0,
@@ -95,14 +95,14 @@ class ProgressDB:
         if self._table_exists("items"):
             cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(items)").fetchall()}
             if "account" not in cols:
-                log.info("Migrating legacy single-account progress.db -> multi-account v3 (preserving all alice items)...")
+                log.info("Migrating legacy single-account progress.db -> multi-account v3 (preserving all primary items)...")
                 self.conn.executescript(
                     """
                     BEGIN IMMEDIATE;
                     ALTER TABLE items RENAME TO items_v1;
                     CREATE TABLE items (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        account TEXT NOT NULL DEFAULT 'alice',
+                        account TEXT NOT NULL DEFAULT 'primary',
                         rel_path TEXT NOT NULL,
                         item_type TEXT NOT NULL,
                         has_motion INTEGER NOT NULL DEFAULT 0,
@@ -127,7 +127,7 @@ class ProgressDB:
                         output_size, error_msg, retry_count, created_at, updated_at
                     )
                     SELECT
-                        id, 'alice', rel_path, item_type, CASE WHEN item_type='live_photo' THEN 1 ELSE 0 END,
+                        id, 'primary', rel_path, item_type, CASE WHEN item_type='live_photo' THEN 1 ELSE 0 END,
                         size, mtime, paired_video_rel, paired_video_size, paired_video_mtime, status,
                         batch_id, output_name, output_size, error_msg, retry_count, created_at, updated_at
                     FROM items_v1;
@@ -143,7 +143,7 @@ class ProgressDB:
         if self._table_exists("batches"):
             bcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(batches)").fetchall()}
             if "account" not in bcols:
-                self.conn.execute("ALTER TABLE batches ADD COLUMN account TEXT NOT NULL DEFAULT 'alice'")
+                self.conn.execute("ALTER TABLE batches ADD COLUMN account TEXT NOT NULL DEFAULT 'primary'")
                 self.conn.commit()
             if "freeup_executed_at" not in bcols:
                 self.conn.execute("ALTER TABLE batches ADD COLUMN freeup_executed_at REAL")
@@ -172,10 +172,10 @@ class ProgressDB:
 
         if self._table_exists("kv"):
             old_scan = self.conn.execute("SELECT value FROM kv WHERE key='last_scan_at'").fetchone()
-            new_scan = self.conn.execute("SELECT value FROM kv WHERE key='alice:last_scan_at'").fetchone()
+            new_scan = self.conn.execute("SELECT value FROM kv WHERE key='primary:last_scan_at'").fetchone()
             if old_scan and not new_scan:
                 self.conn.execute(
-                    "INSERT OR IGNORE INTO kv(key, value, updated_at) VALUES('alice:last_scan_at', ?, ?)",
+                    "INSERT OR IGNORE INTO kv(key, value, updated_at) VALUES('primary:last_scan_at', ?, ?)",
                     (str(old_scan["value"]), time.time()),
                 )
                 self.conn.execute("DELETE FROM kv WHERE key='last_scan_at'")

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.1.2
+// @version      2.1.3
 // @description  两步极简操作：① 一键扫描同步（自动识别多账号 /u/N/、更新跳过标记、实时算出待清理项）→ ② 生成复核相册 → 移入 60 天回收站（支持撤销还原，全程免拷文件）。
 // @author       pixel-photo-sync
 // @homepageURL  https://github.com/comicchang/pixel-photo-sync
@@ -16,7 +16,6 @@
 // @grant        GM.setValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
-// @connect      192.0.2.10
 // @connect      localhost
 // @connect      127.0.0.1
 // @connect      *
@@ -30,7 +29,7 @@
   if (pageWin.__PIXEL_PHOTO_SYNC_USERSCRIPT_V2__) return;
   pageWin.__PIXEL_PHOTO_SYNC_USERSCRIPT_V2__ = true;
 
-  const DEFAULT_API_URL = "http://192.0.2.10:8765";
+  const DEFAULT_API_URL = "";
   const KEY_API_URL = "pixel_sync_api_url_v2";
   const KEY_API_TOKEN = "pixel_sync_api_token_v2";
   const KEY_LAST_TRASHED_PREFIX = "pixel_sync_last_trashed_v2_";
@@ -136,6 +135,9 @@
 
   async function apiCall(apiUrl, apiToken, method, path, bodyObj = null, timeout = 300000) {
     const base = String(apiUrl || DEFAULT_API_URL).trim().replace(/\/+$/, "");
+    if (!base) {
+      throw new Error("请先点右上角 ⚙️ 填写 NAS API 地址（例如 http://192.0.2.10:8765）");
+    }
     const headers = {};
     if (apiToken && String(apiToken).trim()) {
       headers.Authorization = `Bearer ${String(apiToken).trim()}`;
@@ -572,7 +574,7 @@
     const urlInput = document.createElement("input");
     urlInput.type = "text";
     urlInput.value = apiUrl;
-    urlInput.placeholder = "群晖 API 地址 (http://192.0.2.10:8765)";
+    urlInput.placeholder = "NAS API 地址 (如 http://192.0.2.10:8765)";
     const tokenInput = document.createElement("input");
     tokenInput.type = "password";
     tokenInput.value = apiToken;

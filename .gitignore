@@ -1,14 +1,66 @@
-# 本机运行态配置与密钥（请由 *.example 复制生成）
+# 1. Local runtime configs, secrets & project-scoped environment state
+#    (Copy from *.example templates; NEVER commit real credentials or private IPs)
 .env
+.env.*
+!.env.example
 .secrets.env
+.secrets.env.*
+!.secrets.env.example
 profiles.json
+profiles.local.json
+/.envs/
 
-# 运行态数据与临时产物
+# 2. Runtime state, SQLite WAL, staging/work pools & exported inventories
 data/
 staging/
 work/
+*.db
+*.db-wal
+*.db-shm
+*.log
+cloud_inventory_*.json
+cleanup_plan_*.json
 
-# Python / 系统杂项
+# 3. Python bytecode, virtualenvs & test/lint caches
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# 4. Java / Android DEX helper intermediate build outputs
+*.class
+*.dex
+tools/mediastore_io/build/
+
+# 5. IDE & editor artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 6. OS & NAS metadata
 .DS_Store
+._*
+Thumbs.db
+Desktop.ini
+@eaDir/
+#recycle/
+
+# 7. AI agent & local orchestration artifacts
+.agents/
+.claude/
+.codex/
+.omp/
+.dotai/
+.gemini/
+*.local.md

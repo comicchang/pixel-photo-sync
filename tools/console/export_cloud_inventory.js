@@ -15,7 +15,7 @@
   if (!signedInEmail || !signedInEmail.includes("@")) {
     throw new Error(`无法读取当前登录 Google 邮箱 (WIZ_global_data.oPEP7c=${signedInEmail || "空"})，拒绝导出以防双账号串号。请刷新主图库页后重试。`);
   }
-  const ACCOUNT_LABEL = (prompt(`当前登录 Google 账号：${signedInEmail}\n请手动输入对应的本地账号名（alice 或 bob，无默认值以防误选）：`, "") || "").trim();
+  const ACCOUNT_LABEL = (prompt(`当前登录 Google 账号：${signedInEmail}\n请手动输入对应的本地账号名（如 alice 或 bob，无默认值以防误选）：`, "") || "").trim();
   if (!ACCOUNT_LABEL) {
     throw new Error("已取消导出（账号名为空）。");
   }
@@ -188,5 +188,5 @@
   a.href = URL.createObjectURL(blob);
   a.download = `cloud_inventory_${ACCOUNT_LABEL}_${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
-  console.log(`[pixel-sync] ✅ 导出校验通过！映射 [${signedInEmail || "未知"} <-> ${ACCOUNT_LABEL}]，共 ${payload.total} 条（补齐 ${enrichedCount} 条），请拷贝到 192.0.2.10:/volume1/docker/pixel-photo-sync/data/`);
+  console.log(`[pixel-sync] ✅ 导出校验通过！映射 [${signedInEmail || "未知"} <-> ${ACCOUNT_LABEL}]，共 ${payload.total} 条（补齐 ${enrichedCount} 条），请拷贝到 <YOUR_NAS>:/volume1/docker/pixel-photo-sync/data/`);
 })();

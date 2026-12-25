@@ -26,7 +26,7 @@
       "staging_subdir": "bob",
       "android_user_id": 10,
       "profile_kind": "secondary",
-      "profile_label": "",
+      "profile_label": "Secondary",
       "pin_env": "PIN_BOB",
       "transport": "adb",
       "device_sync_dir": "/storage/emulated/10/DCIM/PixelSync_bob",
