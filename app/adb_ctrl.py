@@ -1380,6 +1380,8 @@ class AdbController:
 
             expected_fg_uid = 0 if acc.profile_kind == "work" else acc.android_user_id
             confirmed = False
+            saw_progress = False
+            last_progress_text = ""
             for _ in range(15):
                 time.sleep(3.0)
                 cur_uid = self.get_current_user(serial)
@@ -1398,6 +1400,39 @@ class AdbController:
                 all_texts = " | ".join(
                     n.attrib.get("text", "") for n in root.iter("node") if n.attrib.get("text")
                 )
+
+                # Handle Google Photos already running Free up space directly (skips confirm button!)
+                has_progress_node = self._has_node(root, r"free_up_space_progress_text")
+                if has_progress_node or re.search(
+                    r"正在释放此设备的空间|正在释放空间|Freeing up space|Freeing up\s+[\d.,]+",
+                    all_texts,
+                    re.IGNORECASE,
+                ):
+                    log.info("[%s] Native Free up space is already in progress (%s)", acc.name, all_texts[:120])
+                    confirmed = True
+                    saw_progress = True
+                    last_progress_text = all_texts
+                    break
+
+                # Handle already-completed screen (e.g., background free-up just finished)
+                if self._has_node(root, r"free_up_space_completed_title") or re.search(
+                    r"已释放|Space freed|freed up",
+                    all_texts,
+                    re.IGNORECASE,
+                ):
+                    ok_done, info_done = self._find_and_tap(
+                        serial,
+                        root,
+                        res_id_pattern=r"done_button",
+                        text_pattern=r"^(完成|Done|知道了|Got it|关闭|Close)$",
+                        clickable_only=True,
+                        allowed_packages=(PHOTOS_PKG,),
+                    )
+                    log.info("[%s] Native Free up space already completed (%s)", acc.name, info_done or "completed_marker")
+                    result["outcome"] = "freed_ok"
+                    result["detail"] = f"Native Free up space completed ({info_done or all_texts[:120]})"
+                    return result
+
                 if re.search(
                     r"没有可释放|无可释放|无需释放|Nothing to free up|No items to remove|all set",
                     all_texts,
@@ -1424,6 +1459,23 @@ class AdbController:
                     result["detail"] = f"Google Photos reports nothing ready to free up ({all_texts[:160]})"
                     return result
 
+                ok_allow, info_allow = self._find_and_tap(
+                    serial,
+                    root,
+                    text_pattern=r"^(允许|Allow|继续|Continue)$",
+                    clickable_only=True,
+                    allowed_packages=(
+                        PHOTOS_PKG,
+                        "com.android.permissioncontroller",
+                        "com.google.android.permissioncontroller",
+                        "com.android.packageinstaller",
+                        "com.android.documentsui",
+                    ),
+                )
+                if ok_allow:
+                    log.info("[%s] Tapped pre-confirm permission dialog: %s", acc.name, info_allow)
+                    continue
+
                 ok, info = self._find_and_tap(
                     serial,
                     root,
@@ -1441,8 +1493,12 @@ class AdbController:
                 result["detail"] = f"Timed out waiting for Free up confirmation button; see {dump_path.name}"
                 return result
 
-            deadline = time.monotonic() + 300
-            while time.monotonic() < deadline:
+            # Adaptive progress-aware completion wait: base 300s idle window, extended up to 900s hard cap
+            # whenever Google Photos' progress indicator visibly advances on large multi-GB deletions.
+            start_wait = time.monotonic()
+            hard_deadline = start_wait + 900
+            idle_deadline = start_wait + 300
+            while time.monotonic() < min(hard_deadline, idle_deadline):
                 time.sleep(4.0)
                 cur_uid = self.get_current_user(serial)
                 if cur_uid != expected_fg_uid:
@@ -1472,6 +1528,7 @@ class AdbController:
                 )
                 if ok_allow:
                     log.info("[%s] Tapped permission confirmation: %s", acc.name, info_allow)
+                    idle_deadline = max(idle_deadline, time.monotonic() + 300)
                     continue
 
                 completed_title = self._has_node(root, r"free_up_space_completed_title")
@@ -1493,8 +1550,27 @@ class AdbController:
                     result["detail"] = f"Native Free up space completed ({info_done or all_texts[:120]})"
                     return result
 
+                in_progress_now = self._has_node(root, r"free_up_space_progress_text") or bool(
+                    re.search(r"正在释放此设备的空间|正在释放空间|Freeing up space", all_texts, re.IGNORECASE)
+                )
+                if in_progress_now:
+                    saw_progress = True
+                    if all_texts != last_progress_text:
+                        last_progress_text = all_texts
+                        idle_deadline = max(idle_deadline, time.monotonic() + 300)
+                        log.info("[%s] Native Free up progress update: %s", acc.name, all_texts[:120])
+                    continue
+
+                # If we previously observed Google Photos' authentic Free up progress screen and it has now
+                # cleanly dismissed back to the Photos main tabs, hand off to bounded post-freeup settlement.
+                if saw_progress and (self._has_node(root, r"tab_photos") or self._has_node(root, r"tab_collections")):
+                    log.info("[%s] Native Free up progress screen returned cleanly to Photos home; entering post-freeup settle.", acc.name)
+                    result["outcome"] = "freed_ok"
+                    result["detail"] = "Native Free up space completed/background-handed-off back to Photos home"
+                    return result
+
             result["outcome"] = "freed_timeout"
-            result["detail"] = "Confirmed Free up space, waited 300s without seeing completion marker"
+            result["detail"] = "Confirmed Free up space, waited without seeing completion marker"
             return result
         finally:
             try:

@@ -92,6 +92,13 @@ docker exec pixel-photo-sync pixel-sync inspect-profiles
 docker exec pixel-photo-sync pixel-sync status
 ```
 
+### Browser Userscript One-Click Install (Auto-Updating)
+
+Install **Tampermonkey**, **Violentmonkey**, or **Greasemonkey 4+**, then click or open the direct raw URL below (supports automatic updates with zero redirects):
+
+- **One-Click Install**: [![Install Userscript](https://img.shields.io/badge/Install%20Userscript-v2.1.4%20(Raw)-10b981.svg)](https://raw.githubusercontent.com/comicchang/pixel-photo-sync/main/tools/pixel-photo-sync.user.js)
+- **Direct Raw URL**: `https://raw.githubusercontent.com/comicchang/pixel-photo-sync/main/tools/pixel-photo-sync.user.js`
+
 > **Optional China mainland build mirrors**: `Dockerfile` defaults to official Debian and PyPI sources. To use mirrors, pass `--build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`.
 
 ---

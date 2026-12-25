@@ -2009,6 +2009,110 @@ class TestRedTeamRegressions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 create_api_server(cfg_unsafe)
 
+    def test_freeup_recognizes_in_progress_screen_and_waits_for_completion(self) -> None:
+        """Regression: Google Photos can enter '正在释放此设备的空间' progress screen directly without a confirm button."""
+        import xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb", google_email="bob@example.com")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+
+            xml_home = ET.fromstring(
+                '<hierarchy><node package="com.google.android.apps.photos" '
+                'resource-id="com.google.android.apps.photos:id/selected_account_disc" '
+                'content-desc="bob@example.com" clickable="true" bounds="[1200,100][1400,260]"/></hierarchy>'
+            )
+            xml_menu = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" text="bob@example.com" bounds="[0,0][100,100]"/>'
+                '<node package="com.google.android.apps.photos" '
+                'resource-id="com.google.android.apps.photos:id/og_bento_card_title" '
+                'text="释放此设备的空间" clickable="true" bounds="[100,1800][800,1920]"/>'
+                '</hierarchy>'
+            )
+            xml_prog_0 = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/title" '
+                'text="正在释放此设备的空间" clickable="false" bounds="[84,996][1356,1174]"/>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/free_up_space_progress_text" '
+                'text="已完成 0%，共 1.23 GB" clickable="false" bounds="[84,1174][1356,1332]"/>'
+                '</hierarchy>'
+            )
+            xml_prog_50 = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/title" '
+                'text="正在释放此设备的空间" clickable="false" bounds="[84,996][1356,1174]"/>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/free_up_space_progress_text" '
+                'text="已完成 50%，共 1.23 GB" clickable="false" bounds="[84,1174][1356,1332]"/>'
+                '</hierarchy>'
+            )
+            xml_done = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/free_up_space_completed_title" '
+                'text="已释放 1.23 GB" clickable="false" bounds="[84,996][1356,1174]"/>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/done_button" '
+                'text="完成" clickable="true" bounds="[400,1600][900,1720]"/>'
+                '</hierarchy>'
+            )
+            dumps = iter([xml_home, xml_menu, xml_prog_0, xml_prog_50, xml_done])
+            with patch.object(adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(adb, "_apply_low_heat_display"), \
+                 patch.object(adb, "_shell", return_value=(0, "", "")), \
+                 patch.object(adb, "_launch_app", return_value=True), \
+                 patch.object(adb, "set_display_power", return_value=True), \
+                 patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "_dump_ui_xml", side_effect=lambda *a, **k: next(dumps)), \
+                 patch("time.sleep"):
+                res = adb.trigger_native_free_up_space("S1", acc)
+            self.assertEqual(res["outcome"], "freed_ok")
+
+    def test_freeup_progress_screen_returns_to_home_completes_cleanly(self) -> None:
+        """Regression: if Free up progress screen returns cleanly to Photos home tabs, hand off to settle as freed_ok."""
+        import xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb", google_email="bob@example.com")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+
+            xml_home = ET.fromstring(
+                '<hierarchy><node package="com.google.android.apps.photos" '
+                'resource-id="com.google.android.apps.photos:id/selected_account_disc" '
+                'content-desc="bob@example.com" clickable="true" bounds="[1200,100][1400,260]"/></hierarchy>'
+            )
+            xml_menu = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" text="bob@example.com" bounds="[0,0][100,100]"/>'
+                '<node package="com.google.android.apps.photos" '
+                'resource-id="com.google.android.apps.photos:id/og_bento_card_title" '
+                'text="释放此设备的空间" clickable="true" bounds="[100,1800][800,1920]"/>'
+                '</hierarchy>'
+            )
+            xml_prog = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/free_up_space_progress_text" '
+                'text="已完成 10%，共 1.23 GB" clickable="false" bounds="[84,1174][1356,1332]"/>'
+                '</hierarchy>'
+            )
+            xml_back_home = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/tab_photos" '
+                'text="照片" clickable="true" bounds="[100,2100][300,2250]"/>'
+                '</hierarchy>'
+            )
+            dumps = iter([xml_home, xml_menu, xml_prog, xml_back_home])
+            with patch.object(adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(adb, "_apply_low_heat_display"), \
+                 patch.object(adb, "_shell", return_value=(0, "", "")), \
+                 patch.object(adb, "_launch_app", return_value=True), \
+                 patch.object(adb, "set_display_power", return_value=True), \
+                 patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "_dump_ui_xml", side_effect=lambda *a, **k: next(dumps)), \
+                 patch("time.sleep"):
+                res = adb.trigger_native_free_up_space("S1", acc)
+            self.assertEqual(res["outcome"], "freed_ok")
+
 
 if __name__ == "__main__":
     unittest.main()

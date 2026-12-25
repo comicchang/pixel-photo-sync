@@ -86,6 +86,13 @@ docker exec pixel-photo-sync pixel-sync inspect-profiles
 docker exec pixel-photo-sync pixel-sync status
 ```
 
+### 浏览器油猴脚本一键安装（支持自动检查更新）
+
+安装 **Tampermonkey**、**Violentmonkey** 或 **Greasemonkey 4+** 后，直接点击或打开下方直链即可一键安装（直连 `raw.githubusercontent.com`，无 302 跳转、自动检测更新）：
+
+- **一键安装**：[![安装油猴脚本](https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85%E6%B2%B9%E7%8C%B4%E8%84%9A%E6%9C%AC-v2.1.4%20(Raw)-10b981.svg)](https://raw.githubusercontent.com/comicchang/pixel-photo-sync/main/tools/pixel-photo-sync.user.js)
+- **Raw 直链**：`https://raw.githubusercontent.com/comicchang/pixel-photo-sync/main/tools/pixel-photo-sync.user.js`
+
 > **国内构建镜像加速（可选）**：`Dockerfile` 默认走官方 Debian / PyPI 源；如需切换清华源，可在构建时追加 `--build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`。
 
 ---

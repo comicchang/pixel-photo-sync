@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.1.3
+// @version      2.1.4
 // @description  两步极简操作：① 一键扫描同步（自动识别多账号 /u/N/、更新跳过标记、实时算出待清理项）→ ② 生成复核相册 → 移入 60 天回收站（支持撤销还原，全程免拷文件）。
 // @author       pixel-photo-sync
+// @license      LicenseRef-MITNC-1.0
 // @homepageURL  https://github.com/comicchang/pixel-photo-sync
 // @supportURL   https://github.com/comicchang/pixel-photo-sync/issues
-// @downloadURL  https://github.com/comicchang/pixel-photo-sync/raw/main/tools/pixel-photo-sync.user.js
-// @updateURL    https://github.com/comicchang/pixel-photo-sync/raw/main/tools/pixel-photo-sync.user.js
+// @downloadURL  https://raw.githubusercontent.com/comicchang/pixel-photo-sync/main/tools/pixel-photo-sync.user.js
+// @updateURL    https://raw.githubusercontent.com/comicchang/pixel-photo-sync/main/tools/pixel-photo-sync.user.js
 // @match        https://photos.google.com/*
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlHttpRequest
