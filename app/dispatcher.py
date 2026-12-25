@@ -140,7 +140,7 @@ class Dispatcher:
             if not isinstance(h.formatter, _PinScrubFormatter):
                 h.setFormatter(_PinScrubFormatter(h.formatter, cfg))
         self.db = ProgressDB(cfg.db_path)
-        self.notifier = TelegramNotifier(cfg)
+        self.notifier = TelegramNotifier(cfg, db=self.db)
         self.adb = AdbController(cfg)
         self.running = True
         self._last_scan = 0.0
@@ -307,7 +307,7 @@ class Dispatcher:
             self.notifier.send(
                 f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 源目录挂载异常</b>：<code>{esc(acc.source_root)}</code> 不可达或为空目录（疑似 NFS 断挂），已拒绝打包且未标缺失。",
                 dedup_key=f"source_unmounted_{acc.name}",
-                cooldown_sec=1800,
+                cooldown_sec=14400,
             )
             return None
 
@@ -328,7 +328,7 @@ class Dispatcher:
                 self.notifier.send(
                     f"💾 <b>Pixel Photo Sync [{esc(acc.name)}] 单文件超过设备可用空间</b>：待同步文件大于当前可用空间预算（{_fmt_mb(hard_max_bytes)}），已暂缓避免撑爆设备。",
                     dedup_key=f"oversized_item_{acc.name}",
-                    cooldown_sec=3600,
+                    cooldown_sec=14400,
                 )
             return None
 
@@ -423,7 +423,7 @@ class Dispatcher:
                 self.notifier.send(
                     f"⚠️ <b>Pixel Photo Sync [{esc(acc.name)}]</b> 批次 <code>{esc(batch_id)}</code> 封装全部失败 ({failed_count} 项)，请运行 <code>pixel-sync failed --account {esc(acc.name)}</code> 排查。",
                     dedup_key=f"batch_all_failed_{acc.name}",
-                    cooldown_sec=1800,
+                    cooldown_sec=7200,
                 )
             return None
 
@@ -442,7 +442,7 @@ class Dispatcher:
             self.notifier.send(
                 f"⚠️ <b>Pixel Photo Sync [{esc(acc.name)}] 批次部分封装失败</b>：批次 <code>{esc(batch_id)}</code> 成功 {staged_count} 项、失败 {failed_count} 项，请运行 <code>pixel-sync failed --account {esc(acc.name)}</code> 排查。",
                 dedup_key=f"batch_partial_failed_{acc.name}",
-                cooldown_sec=1800,
+                cooldown_sec=7200,
             )
         log.info(
             "[%s] Batch %s staged into %s: %d file(s), %s (failed=%d)",
@@ -1188,7 +1188,7 @@ class Dispatcher:
             self.notifier.send(
                 f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 存储目录异常</b>：批次 <code>{esc(batch_id)}</code> 监控目录不可访问，已拒绝误标已完成，请检查设备/挂载。",
                 dedup_key=f"dir_missing_{batch_id}",
-                cooldown_sec=3600,
+                cooldown_sec=14400,
             )
             return
 
@@ -1214,7 +1214,7 @@ class Dispatcher:
                 f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 异常清空拦截</b>\n"
                 f"批次 <code>{esc(batch_id)}</code>（{esc(acc.transport)}）在非释放空间窗口内发生 <b>{len(vanished_files)}</b> 个文件消失（疑似手机端手动误删）。程序已拦截，未标记为已备份；若确认已手动释放，可执行 <code>pixel-sync abandon-batch --batch-id {esc(batch_id)}</code>。",
                 dedup_key=f"wipe_guard_{batch_id}",
-                cooldown_sec=3600,
+                cooldown_sec=43200,
             )
             return
 
@@ -1244,7 +1244,7 @@ class Dispatcher:
             self.notifier.send(
                 "📶 <b>Pixel Photo Sync</b>：检测到 Pixel 1 当前未连接 Wi-Fi/网络，暂停释放空间等待网络恢复。",
                 dedup_key="no_wifi",
-                cooldown_sec=3600,
+                cooldown_sec=14400,
             )
             return
 
@@ -1400,7 +1400,7 @@ class Dispatcher:
                 f"样例：<code>{esc(sample_names)}</code>\n"
                 f"上次 UI 状态：<code>{esc(res['outcome'])}</code>（详情见 <code>/volume1/docker/pixel-photo-sync/data/logs/ui_dump_{esc(acc.name)}.xml</code>）。",
                 dedup_key=f"stuck_{batch_id}",
-                cooldown_sec=7200,
+                cooldown_sec=43200,
             )
 
     def run_forever(self) -> None:
@@ -1438,8 +1438,8 @@ class Dispatcher:
                 log.exception("Unhandled error in dispatcher loop: %s", exc)
                 self.notifier.send(
                     f"🚨 <b>Pixel Photo Sync 异常</b>：<code>{esc(str(exc)[:300])}</code>",
-                    dedup_key="loop_exc",
-                    cooldown_sec=1800,
+                    dedup_key=f"loop_exc_{type(exc).__name__}",
+                    cooldown_sec=7200,
                 )
 
             for _ in range(self.cfg.loop_interval_sec):

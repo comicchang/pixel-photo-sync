@@ -2200,6 +2200,45 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(res["outcome"], "nothing_to_free_up")
             self.assertTrue(launch_kwargs and launch_kwargs[0]["clear_task"])
 
+    def test_telegram_notifier_persists_cooldown_across_restarts(self) -> None:
+        from dataclasses import replace
+        from app.notifier import TelegramNotifier
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = replace(
+                _make_test_config(root, (_make_account(root),)),
+                tg_enabled=True,
+                tg_relay_url="http://127.0.0.1:8877/v1/send",
+            )
+            db = ProgressDB(cfg.db_path)
+            calls: list[str] = []
+
+            class FakeResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def fake_urlopen(req, timeout=10):
+                calls.append(req.full_url)
+                return FakeResp()
+
+            now_val = [1_798_200_000.0]
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                 patch("app.notifier.time.time", side_effect=lambda: now_val[0]):
+                n1 = TelegramNotifier(cfg, db=db)
+                self.assertTrue(n1.send("first", dedup_key="wipe_guard_b1", cooldown_sec=43200))
+                self.assertFalse(n1.send("dup same proc", dedup_key="wipe_guard_b1", cooldown_sec=43200))
+                # Simulate container restart (fresh TelegramNotifier backed by same SQLite db)
+                now_val[0] += 3600.0
+                n2 = TelegramNotifier(cfg, db=db)
+                self.assertFalse(n2.send("dup after restart", dedup_key="wipe_guard_b1", cooldown_sec=43200))
+                # After 12h cooldown expires, delivery is allowed again
+                now_val[0] += 40000.0
+                self.assertTrue(n2.send("after cooldown", dedup_key="wipe_guard_b1", cooldown_sec=43200))
+            self.assertEqual(len(calls), 2)
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
