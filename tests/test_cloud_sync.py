@@ -1560,6 +1560,187 @@ class TestRedTeamRegressions(unittest.TestCase):
             with patch.object(adb, "_shell", side_effect=fake_shell):
                 self.assertFalse(adb._is_keyguard_locked("S1"))
 
+    def test_select_pending_items_newest_first_and_packs_full_2gb_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = ProgressDB(root / "progress.db")
+            # Insert 250 small photos (~5 MB each = 1.25 GB total) with ascending timestamps
+            for i in range(250):
+                db.upsert_discovered(
+                    "alice",
+                    f"2026/IMG_{i:04d}.JPG",
+                    "photo",
+                    5 * 1024 * 1024,
+                    1700000000.0 + i * 60.0,
+                )
+            db.commit()
+            # With default 2GB budget and max_files=2000, ALL 250 items are packed, strictly newest -> oldest!
+            picked = db.select_pending_items("alice", max_bytes=2 * 1024**3, max_files=2000)
+            self.assertEqual(len(picked), 250)
+            self.assertEqual(picked[0]["rel_path"], "2026/IMG_0249.JPG")
+            self.assertEqual(picked[-1]["rel_path"], "2026/IMG_0000.JPG")
+            # Respects max_bytes cap cleanly
+            picked_cap = db.select_pending_items("alice", max_bytes=25 * 1024 * 1024, max_files=2000)
+            self.assertEqual(len(picked_cap), 5)
+            self.assertEqual([r["rel_path"] for r in picked_cap], [f"2026/IMG_{249 - k:04d}.JPG" for k in range(5)])
+            db.close()
+
+    def test_mediastore_push_preserves_date_modified_and_datetaken(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+            src = root / "sample.jpg"
+            src.write_bytes(b"jpeg-bytes-1234")
+            orig_ts = 1396159034
+            os.utime(src, (orig_ts, orig_ts))
+
+            seen_cmds: list[str] = []
+
+            def fake_shell(_serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                seen_cmds.append(cmd)
+                if cmd.startswith("stat -c %s"):
+                    return 0, str(src.stat().st_size), ""
+                if "MediaStoreIO write" in cmd:
+                    return 0, f"OK {src.stat().st_size}", ""
+                return 0, "", ""
+
+            def fake_run(args, timeout=30, serial=None, redact_on_error=False, stdin_text=None):
+                return subprocess.CompletedProcess(["adb", *args], 0, "", "")
+
+            with patch.object(adb, "_ensure_mediastore_helper"), \
+                 patch.object(adb, "_shell", side_effect=fake_shell), \
+                 patch.object(adb, "_run", side_effect=fake_run), \
+                 patch.object(adb, "_mediastore_query", side_effect=[[{"_id": "77"}], [{"datetaken": "NULL"}]]), \
+                 patch("time.sleep"):
+                adb.push_file("S1", "/storage/emulated/10/DCIM/PixelSync_bob", src, "sample.jpg", android_user_id=10)
+
+            insert_cmds = [c for c in seen_cmds if c.startswith("content insert")]
+            update_cmds = [c for c in seen_cmds if c.startswith("content update")]
+            scan_cmds = [c for c in seen_cmds if "MEDIA_SCANNER_SCAN_FILE" in c]
+            self.assertEqual(len(insert_cmds), 1)
+            self.assertIn(f"date_modified:l:{orig_ts}", insert_cmds[0])
+            self.assertIn(f"datetaken:l:{orig_ts * 1000}", insert_cmds[0])
+            self.assertEqual(len(scan_cmds), 1)
+            self.assertTrue(any(f"date_modified:l:{orig_ts}" in c and f"datetaken:l:{orig_ts * 1000}" in c for c in update_cmds))
+
+    def test_native_delete_from_device_fallback_strictly_gated_and_never_taps_trash(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+
+            pkg = "com.google.android.apps.photos"
+            # 1) When Account Menu shows '正在备份' (still backing up), fallback MUST NOT run!
+            xml_home = ET.fromstring(f'<hierarchy><node package="{pkg}" resource-id="{pkg}:id/selected_account_disc" bounds="[1200,100][1400,260]"/></hierarchy>')
+            xml_menu_busy = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" text="{acc.google_email}" bounds="[100,50][500,90]"/>'
+                f'<node package="{pkg}" text="正在备份 5 项内容" bounds="[100,100][500,200]"/>'
+                f'<node package="{pkg}" text="释放此设备的空间" bounds="[100,400][500,500]"/>'
+                f'</hierarchy>'
+            )
+            xml_nothing = ET.fromstring(f'<hierarchy><node package="{pkg}" text="没有可释放的空间" bounds="[100,100][500,200]"/></hierarchy>')
+
+            with patch.object(adb, "ensure_profile_active", return_value=(True, "user_10_ready")), \
+                 patch.object(adb, "_ensure_photos_ready", return_value=xml_home), \
+                 patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "set_display_power", return_value=True), \
+                 patch.object(adb, "_shell", return_value=(0, "", "")), \
+                 patch.object(adb, "_dump_ui_xml", side_effect=[xml_menu_busy, xml_nothing]), \
+                 patch.object(adb, "_native_delete_from_device_in_camera") as mock_fb, \
+                 patch("time.sleep"):
+                res_busy = adb.trigger_native_free_up_space("S1", acc)
+            self.assertEqual(res_busy["outcome"], "nothing_to_free_up")
+            mock_fb.assert_not_called()
+
+            # 2) Happy path: Backup complete -> Camera -> select end_checkmark -> overflow -> 从设备中删除 -> freed_ok (never move_to_trash!)
+            tapped_cmds: list[str] = []
+
+            def rec_shell(_serial: str, cmd: str, timeout: int = 30, redact_on_error: bool = False):
+                tapped_cmds.append(cmd)
+                return 0, "", ""
+
+            xml_col_home = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" text="已完成备份" bounds="[100,100][300,200]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/tab_collections" text="合集" bounds="[500,2100][700,2300]"/>'
+                f'</hierarchy>'
+            )
+            xml_col = ET.fromstring(
+                f'<hierarchy><node package="{pkg}" text="相机" bounds="[100,1600][300,1750]"/></hierarchy>'
+            )
+            xml_cam_items = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/local_folders_standard_title" text="相机" bounds="[200,150][600,240]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/autobackup_folder_switch_icon" checked="true" bounds="[1200,300][1400,500]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/end_checkmark" content-desc="选择" bounds="[1250,550][1420,710]"/>'
+                f'</hierarchy>'
+            )
+            xml_selected = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/action_mode_close_button" bounds="[0,112][196,280]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/move_to_trash" bounds="[1146,112][1314,280]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/actionbar_overflow" bounds="[1314,112][1440,280]"/>'
+                f'</hierarchy>'
+            )
+            xml_overflow = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/title" text="从设备中删除" bounds="[796,183][1370,267]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/title" text="移至文件夹" bounds="[796,351][1370,435]"/>'
+                f'</hierarchy>'
+            )
+            xml_confirm = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" text="要从设备中删除吗？该内容会保留在您的 Google 账号中。" bounds="[100,1000][1300,1200]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/delete_confirmation_button" text="从设备中删除" clickable="true" bounds="[800,1300][1200,1450]"/>'
+                f'</hierarchy>'
+            )
+            xml_cam_empty = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/local_folders_standard_title" text="相机" bounds="[200,150][600,240]"/>'
+                f'</hierarchy>'
+            )
+
+            with patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "_get_screen_size", return_value=(1440, 2560)), \
+                 patch.object(adb, "_shell", side_effect=rec_shell), \
+                 patch.object(
+                     adb,
+                     "_dump_ui_xml",
+                     side_effect=[xml_col_home, xml_col, xml_cam_items, xml_cam_items, xml_selected, xml_overflow, xml_confirm, xml_cam_empty, xml_cam_empty],
+                 ), \
+                 patch("time.sleep"):
+                fb_ok = adb._native_delete_from_device_in_camera("S1", acc, root / "ui.xml", expected_fg_uid=10)
+            self.assertEqual(fb_ok["outcome"], "freed_ok")
+            # Assert move_to_trash center (1230, 196) was NEVER tapped!
+            self.assertNotIn("input tap 1230 196", tapped_cmds)
+            self.assertIn("input tap 1377 196", tapped_cmds)  # actionbar_overflow center
+            self.assertIn("input tap 1083 225", tapped_cmds)  # 从设备中删除 menu item
+            self.assertIn("input tap 1000 1375", tapped_cmds)  # delete_confirmation_button
+
+            # 3) Fail-closed when '从设备中删除' is NOT offered (unbacked-up item selected)
+            xml_overflow_no_del = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/title" text="移至文件夹" bounds="[796,351][1370,435]"/>'
+                f'</hierarchy>'
+            )
+            with patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "_get_screen_size", return_value=(1440, 2560)), \
+                 patch.object(adb, "_shell", return_value=(0, "", "")), \
+                 patch.object(
+                     adb,
+                     "_dump_ui_xml",
+                     side_effect=[xml_col_home, xml_col, xml_cam_items, xml_cam_items, xml_selected, xml_overflow_no_del, xml_selected],
+                 ), \
+                 patch("time.sleep"):
+                fb_safe = adb._native_delete_from_device_in_camera("S1", acc, root / "ui.xml", expected_fg_uid=10)
+            self.assertEqual(fb_safe["outcome"], "nothing_to_free_up")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -194,7 +194,7 @@ class Config:
             logs_dir=data_dir / "logs",
             stability_seconds=int(os.getenv("STABILITY_SECONDS", "120")),
             batch_max_bytes=int(os.getenv("BATCH_MAX_BYTES", str(2147483648))),
-            batch_max_files=int(os.getenv("BATCH_MAX_FILES", "200")),
+            batch_max_files=int(os.getenv("BATCH_MAX_FILES", "2000")),
             min_device_free_mb=int(os.getenv("MIN_DEVICE_FREE_MB", "4096")),
             max_battery_temp_c=max_temp,
             resume_battery_temp_c=resume_temp,

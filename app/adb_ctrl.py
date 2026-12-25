@@ -530,12 +530,14 @@ class AdbController:
                     f"Temp size mismatch after push {remote_name}: local={local_size} remote={first_line!r} err={err_s}"
                 )
 
+            local_mtime_ms = local_mtime * 1000
             insert_cmd = (
                 f"content insert --user {android_user_id} --uri {shlex.quote(collection_uri)} "
                 f"--bind _display_name:s:{shlex.quote(remote_name)} "
                 f"--bind mime_type:s:{shlex.quote(mime_type)} "
                 f"--bind relative_path:s:{shlex.quote(rel_path)} "
                 f"--bind date_modified:l:{local_mtime} "
+                f"--bind datetaken:l:{local_mtime_ms} "
                 f"--bind is_pending:i:1"
             )
             rc_i, out_i, err_i = self._shell(serial, insert_cmd, timeout=30)
@@ -569,12 +571,44 @@ class AdbController:
             rc_u, out_u, err_u = self._shell(
                 serial,
                 f"content update --user {android_user_id} --uri {shlex.quote(item_uri)} "
-                f"--bind is_pending:i:0 --bind _size:l:{local_size} --bind date_modified:l:{local_mtime}",
+                f"--bind is_pending:i:0 --bind _size:l:{local_size} "
+                f"--bind date_modified:l:{local_mtime} --bind datetaken:l:{local_mtime_ms}",
                 timeout=30,
             )
             if rc_u != 0 or "Error" in f"{out_u}\n{err_u}" or "Exception" in f"{out_u}\n{err_u}":
                 raise RuntimeError(f"MediaStore publish (is_pending=0) failed for {remote_name} ({item_uri}): {err_u or out_u}")
+            published_uri = item_uri
             item_uri = ""  # Published cleanly; do not delete in except handler
+
+            # Populate native MediaStore dimensions/orientation/duration via MediaScanner, then restore exact original
+            # date_modified (and fallback datetaken if EXIF lacked DateTimeOriginal) so non-EXIF media keeps exact dates.
+            try:
+                scan_uri = f"file://{sync_dir.rstrip('/')}/{remote_name}"
+                self._shell(
+                    serial,
+                    f"am broadcast --user {android_user_id} -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+                    f"-d {shlex.quote(scan_uri)} >/dev/null",
+                    timeout=20,
+                )
+                time.sleep(0.25)
+                post_rows = self._mediastore_query(
+                    serial,
+                    android_user_id,
+                    collection_uri,
+                    f"_id={row_id}",
+                    projection="datetaken",
+                )
+                has_dt = bool(post_rows and str(post_rows[0].get("datetaken", "")).isdigit())
+                rebind = f"--bind date_modified:l:{local_mtime}"
+                if not has_dt:
+                    rebind += f" --bind datetaken:l:{local_mtime_ms}"
+                self._shell(
+                    serial,
+                    f"content update --user {android_user_id} --uri {shlex.quote(published_uri)} {rebind}",
+                    timeout=20,
+                )
+            except Exception as exc:
+                log.debug("Post-publish MediaScanner/metadata restore skipped for %s (non-fatal): %s", remote_name, exc)
         except Exception:
             if item_uri:
                 try:
@@ -1312,15 +1346,25 @@ class AdbController:
                 return result
 
             # Verify active Google Photos account email matches acc.google_email (when configured) BEFORE tapping Free up space!
+            menu_strings = " | ".join(
+                f"{n.attrib.get('text', '')} {n.attrib.get('content-desc', '')}"
+                for n in root.iter("node")
+            )
             if acc.google_email:
-                menu_strings = " | ".join(
-                    f"{n.attrib.get('text', '')} {n.attrib.get('content-desc', '')}"
-                    for n in root.iter("node")
-                ).lower()
-                if acc.google_email.lower() not in menu_strings:
+                if acc.google_email.lower() not in menu_strings.lower():
                     result["outcome"] = "account_mismatch"
                     result["detail"] = f"Configured google_email {acc.google_email!r} not visible in Google Photos account menu; refusing Free up space"
                     return result
+
+            backup_complete_verified = bool(
+                re.search(r"备份已完成|已完成备份|Backup complete", menu_strings, re.IGNORECASE)
+            ) and not bool(
+                re.search(
+                    r"正在备份|准备备份|等待.*备份|已暂停|备份已关闭|Backing up|Preparing backup|Waiting for|Backup paused|Backup is off",
+                    menu_strings,
+                    re.IGNORECASE,
+                )
+            )
 
             ok, info = self._find_and_tap(
                 serial,
@@ -1359,6 +1403,23 @@ class AdbController:
                     all_texts,
                     re.IGNORECASE,
                 ):
+                    if backup_complete_verified:
+                        log.info(
+                            "[%s] Free up space reported nothing ready despite 'Backup complete'; "
+                            "falling back to Google Photos native Camera -> Delete from device...",
+                            acc.name,
+                        )
+                        fb_res = self._native_delete_from_device_in_camera(
+                            serial,
+                            acc,
+                            dump_path,
+                            expected_fg_uid=expected_fg_uid,
+                        )
+                        if fb_res["outcome"] == "freed_ok":
+                            return fb_res
+                        if fb_res["outcome"] in ("user_changed_mid_freeup", "photos_anr"):
+                            return fb_res
+                        log.info("[%s] Native Delete-from-device fallback did not delete items: %s", acc.name, fb_res)
                     result["outcome"] = "nothing_to_free_up"
                     result["detail"] = f"Google Photos reports nothing ready to free up ({all_texts[:160]})"
                     return result
@@ -1443,3 +1504,263 @@ class AdbController:
                     self._shell(serial, "input keyevent KEYCODE_SLEEP")
             except Exception:
                 pass
+
+    def _native_delete_from_device_in_camera(
+        self,
+        serial: str,
+        acc: AccountProfile,
+        dump_path: Path,
+        expected_fg_uid: int,
+        max_rounds: int = 60,
+        timeout_sec: float = 300.0,
+    ) -> dict[str, str]:
+        """
+        Fail-closed Google Photos native fallback when 'Free up space' skips recently added (<30d) photos
+        even though Account Menu already confirmed 'Backup complete':
+        Navigates to Collections -> Camera (verified auto-backup ON), selects visible day groups via
+        [end_checkmark], opens [actionbar_overflow] (NEVER [move_to_trash]), and taps exact
+        '从设备中删除' / 'Delete from device'. Google Photos itself hides 'Delete from device' whenever
+        any selected item is not 100% cloud-backed-up, preserving zero-data-loss guarantees.
+        """
+        self._shell(
+            serial,
+            f"am start --user {acc.android_user_id} -n {PHOTOS_PKG}/.home.HomeActivity --activity-clear-task",
+            timeout=20,
+        )
+        time.sleep(2.5)
+
+        if self.get_current_user(serial) != expected_fg_uid:
+            return {"outcome": "user_changed_mid_freeup", "detail": "Android user changed before Camera fallback"}
+
+        root = self._dump_ui_xml(serial, dump_path)
+        if root is None:
+            return {"outcome": "ui_dump_failed", "detail": "Failed to dump Google Photos Home for Camera fallback"}
+        if self._is_photos_anr(root):
+            return {"outcome": "photos_anr", "detail": "Google Photos ANR on Home before Camera fallback"}
+
+        home_texts = " | ".join(n.attrib.get("text", "") for n in root.iter("node") if n.attrib.get("text"))
+        if re.search(r"正在备份|准备备份|Backing up|Preparing backup", home_texts, re.IGNORECASE):
+            return {"outcome": "nothing_to_free_up", "detail": f"Home shows active backup ({home_texts[:120]})"}
+
+        ok_col, info_col = self._find_and_tap(
+            serial,
+            root,
+            res_id_pattern=r"tab_collections",
+            text_pattern=r"^(合集|Collections|媒体库|Library)$",
+            allowed_packages=(PHOTOS_PKG,),
+        )
+        if not ok_col:
+            return {"outcome": "nothing_to_free_up", "detail": "Could not locate Collections tab for Camera fallback"}
+        log.info("[%s] Camera fallback tapped Collections tab: %s", acc.name, info_col)
+        time.sleep(2.0)
+
+        root = self._dump_ui_xml(serial, dump_path)
+        if root is None:
+            return {"outcome": "ui_dump_failed", "detail": "Failed to dump Collections tab"}
+
+        ok_cam, info_cam = self._find_and_tap(
+            serial,
+            root,
+            text_pattern=r"^(相机|Camera)$",
+            allowed_packages=(PHOTOS_PKG,),
+        )
+        if not ok_cam:
+            w, h = self._get_screen_size(serial)
+            self._shell(serial, f"input swipe {w // 2} {int(h * 0.72)} {w // 2} {int(h * 0.30)} 300", timeout=10)
+            time.sleep(1.5)
+            root = self._dump_ui_xml(serial, dump_path)
+            if root is not None:
+                ok_cam, info_cam = self._find_and_tap(
+                    serial,
+                    root,
+                    text_pattern=r"^(相机|Camera)$",
+                    allowed_packages=(PHOTOS_PKG,),
+                )
+        if not ok_cam:
+            return {"outcome": "nothing_to_free_up", "detail": "Could not locate Camera folder in Collections"}
+        log.info("[%s] Camera fallback entered Camera folder: %s", acc.name, info_cam)
+        time.sleep(2.5)
+
+        root = self._dump_ui_xml(serial, dump_path)
+        if root is None:
+            return {"outcome": "ui_dump_failed", "detail": "Failed to dump Camera folder UI"}
+        if self._is_photos_anr(root):
+            return {"outcome": "photos_anr", "detail": "Google Photos ANR inside Camera folder"}
+
+        in_camera = any(
+            re.search(r"local_folders_standard_title", n.attrib.get("resource-id", ""), re.IGNORECASE)
+            and re.fullmatch(r"相机|Camera", n.attrib.get("text", "").strip(), re.IGNORECASE)
+            for n in root.iter("node")
+        )
+        if not in_camera:
+            return {"outcome": "nothing_to_free_up", "detail": "Camera folder title not verified; aborting fail-closed"}
+
+        for n in root.iter("node"):
+            if re.search(r"autobackup_folder_switch_icon", n.attrib.get("resource-id", ""), re.IGNORECASE):
+                if n.attrib.get("checked") != "true":
+                    return {"outcome": "nothing_to_free_up", "detail": "Camera auto-backup switch is OFF; refusing Delete from device"}
+
+        _, screen_h = self._get_screen_size(serial)
+        deadline = time.monotonic() + timeout_sec
+        deleted_rounds = 0
+
+        for _round in range(max_rounds):
+            if time.monotonic() >= deadline:
+                break
+            if self.get_current_user(serial) != expected_fg_uid:
+                return {"outcome": "user_changed_mid_freeup", "detail": "Android user changed during Camera Delete-from-device"}
+
+            root = self._dump_ui_xml(serial, dump_path)
+            if root is None:
+                time.sleep(1.0)
+                root = self._dump_ui_xml(serial, dump_path)
+                if root is None:
+                    break
+            if self._is_photos_anr(root):
+                return {"outcome": "photos_anr", "detail": "Google Photos ANR during Camera Delete-from-device"}
+
+            if self._has_node(root, r"action_mode_close_button"):
+                self._find_and_tap(
+                    serial,
+                    root,
+                    res_id_pattern=r"action_mode_close_button",
+                    allowed_packages=(PHOTOS_PKG,),
+                )
+                time.sleep(0.8)
+                continue
+
+            still_camera = any(
+                re.search(r"local_folders_standard_title", n.attrib.get("resource-id", ""), re.IGNORECASE)
+                and re.fullmatch(r"相机|Camera", n.attrib.get("text", "").strip(), re.IGNORECASE)
+                for n in root.iter("node")
+            )
+            if not still_camera:
+                break
+
+            check_pts: list[tuple[int, int]] = []
+            seen_pts: set[tuple[int, int]] = set()
+            for n in root.iter("node"):
+                if n.attrib.get("package") != PHOTOS_PKG:
+                    continue
+                if not re.search(r"end_checkmark", n.attrib.get("resource-id", ""), re.IGNORECASE):
+                    continue
+                m_b = BOUNDS_RE.match(n.attrib.get("bounds", ""))
+                if not m_b:
+                    continue
+                x1, y1, x2, y2 = map(int, m_b.groups())
+                if x2 <= x1 or y2 <= y1 or y1 < 280 or y2 > screen_h - 100:
+                    continue
+                pt = ((x1 + x2) // 2, (y1 + y2) // 2)
+                if pt not in seen_pts:
+                    seen_pts.add(pt)
+                    check_pts.append(pt)
+            check_pts.sort(key=lambda p: p[1])
+            check_pts = check_pts[:6]
+
+            if not check_pts:
+                break
+
+            for cx, cy in check_pts:
+                self._shell(serial, f"input tap {cx} {cy}", timeout=10)
+                time.sleep(0.25)
+
+            time.sleep(0.8)
+            sel_root = self._dump_ui_xml(serial, dump_path)
+            if sel_root is None:
+                break
+
+            ok_ov, info_ov = self._find_and_tap(
+                serial,
+                sel_root,
+                res_id_pattern=r"actionbar_overflow",
+                allowed_packages=(PHOTOS_PKG,),
+            )
+            if not ok_ov:
+                self._find_and_tap(
+                    serial,
+                    sel_root,
+                    res_id_pattern=r"action_mode_close_button",
+                    allowed_packages=(PHOTOS_PKG,),
+                )
+                break
+            time.sleep(1.2)
+
+            ov_root = self._dump_ui_xml(serial, dump_path)
+            if ov_root is None:
+                self._shell(serial, "input keyevent KEYCODE_BACK", timeout=10)
+                break
+
+            ok_del, info_del = self._find_and_tap(
+                serial,
+                ov_root,
+                text_pattern=r"^(从设备中删除|Delete from device)$",
+                allowed_packages=(PHOTOS_PKG,),
+            )
+            if not ok_del:
+                log.info(
+                    "[%s] 'Delete from device' not offered in Camera overflow (items likely still syncing); stopping fail-closed.",
+                    acc.name,
+                )
+                self._shell(serial, "input keyevent KEYCODE_BACK", timeout=10)
+                time.sleep(0.6)
+                close_root = self._dump_ui_xml(serial, dump_path)
+                if close_root is not None:
+                    self._find_and_tap(
+                        serial,
+                        close_root,
+                        res_id_pattern=r"action_mode_close_button",
+                        allowed_packages=(PHOTOS_PKG,),
+                    )
+                break
+
+            log.info("[%s] Tapped native Delete from device (round %d, %d day group(s)): %s", acc.name, deleted_rounds + 1, len(check_pts), info_del)
+            time.sleep(1.5)
+
+            dlg_root = self._dump_ui_xml(serial, dump_path)
+            if dlg_root is not None:
+                dlg_texts = " | ".join(
+                    n.attrib.get("text", "") for n in dlg_root.iter("node") if n.attrib.get("text")
+                )
+                if re.search(r"移至回收站|Move to trash|Move to bin|永久删除|permanently delete", dlg_texts, re.IGNORECASE):
+                    log.error("[%s] Unexpected Trash/Permanent-delete dialog (%s); aborting immediately!", acc.name, dlg_texts[:160])
+                    self._shell(serial, "input keyevent KEYCODE_BACK", timeout=10)
+                    break
+                if re.search(
+                    r"从设备中删除|保留在您的|Delete from device|stay in your Google Account|允许.*删除|Allow.*delete",
+                    dlg_texts,
+                    re.IGNORECASE,
+                ):
+                    ok_cf, info_cf = self._find_and_tap(
+                        serial,
+                        dlg_root,
+                        res_id_pattern=r"delete_confirmation_button|android:id/button1",
+                        text_pattern=r"^(删除|从设备中删除|Delete|Delete from device|允许|Allow|确定|OK)$",
+                        clickable_only=True,
+                        allowed_packages=(
+                            PHOTOS_PKG,
+                            "android",
+                            "com.android.permissioncontroller",
+                            "com.google.android.permissioncontroller",
+                        ),
+                    )
+                    if ok_cf:
+                        log.info("[%s] Confirmed native Delete from device dialog: %s", acc.name, info_cf)
+                        time.sleep(2.0)
+
+            for _ in range(8):
+                chk_root = self._dump_ui_xml(serial, dump_path)
+                if chk_root is None or not self._has_node(chk_root, r"action_mode_close_button"):
+                    break
+                time.sleep(1.0)
+
+            deleted_rounds += 1
+
+        if deleted_rounds > 0:
+            return {
+                "outcome": "freed_ok",
+                "detail": f"Native Delete-from-device cleared {deleted_rounds} day-group batch(es) in Camera",
+            }
+        return {
+            "outcome": "nothing_to_free_up",
+            "detail": "No backed-up items eligible for native Delete-from-device in Camera",
+        }

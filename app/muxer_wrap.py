@@ -197,7 +197,7 @@ def stage_item(
             muxer.mux()
             actual_out = Path(muxer.output_fpath)
             st = src_path.stat()
-            os.utime(actual_out, (st.st_atime, st.st_mtime))
+            os.utime(actual_out, ns=(st.st_atime_ns, st.st_mtime_ns))
 
             info = verify_motion_photo(
                 et,
@@ -213,6 +213,7 @@ def stage_item(
             expected_out_sha = _sha256_path(actual_out)
             try:
                 shutil.move(str(actual_out), str(tmp_stage))
+                os.utime(tmp_stage, ns=(st.st_atime_ns, st.st_mtime_ns))
                 out_size = tmp_stage.stat().st_size
                 if out_size != int(info["size"]):
                     raise IOError(f"Staged live photo size mismatch after move: expected={info['size']} got={out_size}")
@@ -232,9 +233,11 @@ def stage_item(
     final_name = make_safe_flat_name(rel_path)
     tmp_stage = staging_dir / f".{final_name}.{os.getpid()}.{time.time_ns()}.tmp"
     final_path = staging_dir / final_name
-    expected_size = src_path.stat().st_size
+    src_stat = src_path.stat()
+    expected_size = src_stat.st_size
     try:
         shutil.copy2(src_path, tmp_stage)
+        os.utime(tmp_stage, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
         copied_size = tmp_stage.stat().st_size
         if copied_size != expected_size:
             raise IOError(f"Copied size mismatch for {rel_path}: expected={expected_size} got={copied_size}")

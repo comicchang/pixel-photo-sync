@@ -433,12 +433,12 @@ class ProgressDB:
             rows = self.conn.execute(
                 "SELECT * FROM items WHERE account=? AND status='pending' "
                 "AND (size + COALESCE(paired_video_size, 0)) <= ? "
-                "ORDER BY mtime ASC LIMIT ?",
+                "ORDER BY mtime DESC LIMIT ?",
                 (account, hard_max_bytes, max_files * 3),
             ).fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT * FROM items WHERE account=? AND status='pending' ORDER BY mtime ASC LIMIT ?",
+                "SELECT * FROM items WHERE account=? AND status='pending' ORDER BY mtime DESC LIMIT ?",
                 (account, max_files * 3),
             ).fetchall()
         selected: list[sqlite3.Row] = []
