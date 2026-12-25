@@ -1,4 +1,4 @@
-.PHONY: help check test test-hygiene lint-js docs-check
+.PHONY: help check test test-hygiene lint-js docs-check pixel1
 
 PYTHON ?= python3
 NODE ?= node
@@ -32,3 +32,10 @@ lint-js: ## Verify JavaScript syntax of Userscript and console tools
 
 docs-check: ## Alias to run Markdown relative-link and SVG XML validation
 	@$(PYTHON) -m unittest tests.test_repo_hygiene.RepoHygieneGuardrailTests.test_markdown_relative_links_and_images_resolve tests.test_repo_hygiene.RepoHygieneGuardrailTests.test_svg_assets_are_well_formed_xml -v
+
+pixel1:
+	@printf '\033[1;36m   ___________ \033[0m\n'
+	@printf '\033[1;36m  |  o  [==]  |\033[0m  \033[1mPixel 1 (2016) — Still On Duty\033[0m\n'
+	@printf '\033[1;36m  |  OLED OFF |\033[0m  5 GB sliding pool · Locked BL · Zero Root\n'
+	@printf '\033[1;36m  |   < 42C   |\033[0m  「2016年出厂的老将怎么也想不到，十年后还在 NAS 旁边关屏搬砖。」\n'
+	@printf '\033[1;36m  |____[G]____|\033[0m  Please do not bump the USB cable.\n'

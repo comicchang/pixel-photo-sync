@@ -111,6 +111,7 @@
 
   <!-- COLUMN 3: Stock Pixel 1 -->
   <g transform="translate(816, 94)">
+    <title>Veteran Pixel 1 cooling with OLED off — please don't bump the USB cable. / 老将息屏降温中：请勿摇晃 USB 线，它比我还怕掉线。</title>
     <rect width="348" height="310" rx="14" fill="url(#cardTeal)" stroke="#10b981" stroke-width="1.5"/>
     <rect x="16" y="16" width="204" height="22" rx="11" fill="#064e3b" stroke="#34d399" stroke-width="1"/>
     <text x="118" y="31" text-anchor="middle" class="mono tagGreen">STOCK PIXEL 1 (ANDROID 10)</text>

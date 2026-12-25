@@ -129,3 +129,10 @@ pixel-photo-sync/
 
 - **Independent Project Disclaimer**: This project is an independent personal-archiving and home-lab automation tool. It is **not affiliated with, endorsed by, or sponsored by Google LLC, Apple Inc., or Synology Inc.** Users are solely responsible for complying with all applicable laws, device warranties, and third-party service terms of service.
 - **License**: Distributed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`), a **source-available** license that grants MIT permissions to everyone except the Excluded Parties defined in Section 2 of [`LICENSE`](LICENSE). Third-party component attributions are documented in [`NOTICE`](NOTICE).
+
+<details>
+<summary>Why is a 2016 phone still pulling 24/7 shifts in 2026?</summary>
+
+> Bought as a dusty backup phone, promoted to the hardest-working 24/7 photo courier in the house. Its only two demands: **don't bump the USB cable**, and **keep the battery under 42°C**.
+
+</details>

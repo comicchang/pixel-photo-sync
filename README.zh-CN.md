@@ -123,3 +123,10 @@ pixel-photo-sync/
 
 - **独立项目免责声明**：本项目为个人家庭数据归档与自托管自动化工具，**与 Google LLC、Apple Inc. 及 Synology Inc. 无任何隶属、背书或赞助关系**。使用者应自行遵守所在地法律法规、设备保修政策及所涉第三方服务的使用条款。
 - **许可协议**：本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。请注意该协议属于 **源码可用（Source-Available）协议**（非 OSI 认证的传统 MIT），对 [`LICENSE`](LICENSE) 第 2 条所列排除方之外的所有个人与组织授予与 MIT 等同的使用、修改与分发权利。第三方组件归属详见 [`NOTICE`](NOTICE)。
+
+<details>
+<summary>为什么 2026 年了还在折腾一台 2016 年的手机？</summary>
+
+> 当初买 Pixel 1 时以为只是台吃灰备用机，接上群晖后才发现它是全家最敬业的 7×24 小时照片搬运工——唯一诉求：**USB 线插紧点，电池别超 42°C**。
+
+</details>

@@ -39,3 +39,6 @@ jobs:
         run: |
           git -c core.excludesFile=/dev/null check-ignore -v \
             .env .secrets.env profiles.json .envs/config/local.json data/progress.db staging/tmp.jpg
+
+      - name: Ready check summary
+        run: echo "All checks green — Pixel 1 stays cool, stock, and under 42C."
