@@ -13,6 +13,17 @@
 
 ---
 
+## 推荐方式：安装 Greasemonkey / Tampermonkey / Violentmonkey Userscript
+
+直接安装单文件用户脚本 [`tools/pixel-photo-sync.user.js`](../tools/pixel-photo-sync.user.js)（支持 Chrome Tampermonkey / Violentmonkey、Firefox Greasemonkey、Safari Userscripts）：
+- 打开任意账号的 `https://photos.google.com/`（含 `/u/1/`、`/u/2/` 等多账号路径），右下角自动出现 **`📷 Pixel Sync`** 悬浮按钮；
+- **一键导出清单**：自动读取当前登录邮箱与 `/u/N/` 前缀，实时进度条展示并自动下载 `cloud_inventory_<账号>_YYYY-MM-DD.json`；
+- **免粘贴分批清理**：直接通过文件选择器载入 `cleanup_plan_<账号>_*.json`，自动完成邮箱匹配、有效期与键一致性强校验，再依次点击 **「① 生成待删复核相册」→「② 移入 60 天回收站」**（60 天内可随时点 **「③ 从回收站一键还原」**，全程无永久删除接口）。
+
+*(下文仍保留纯 DevTools Console 手动粘贴方式作为兜底。)*
+
+---
+
 ## 阶段一：导出云端只读全库清单（100% 只读）
 
 > 两个账号（`alice`、`bob`）各自独立操作一次。
