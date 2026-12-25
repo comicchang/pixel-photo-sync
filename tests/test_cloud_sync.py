@@ -1930,9 +1930,20 @@ class TestRedTeamRegressions(unittest.TestCase):
                     return e.code, json.loads(e.read().decode("utf-8"))
 
             try:
-                # 2) Missing/wrong token rejected with 401
+                # 2) Missing/wrong token rejected with 401; LAN userscript/meta endpoints accessible without custom header for auto-update
                 code_noauth, _ = req("GET", "/api/v1/status?with_device=0", token=None)
                 self.assertEqual(code_noauth, 401)
+                with urllib.request.urlopen(f"{base}/pixel-photo-sync.meta.js", timeout=10) as mresp:
+                    meta_txt = mresp.read().decode("utf-8")
+                    self.assertEqual(mresp.status, 200)
+                    self.assertIn("// ==UserScript==", meta_txt)
+                    self.assertIn("@updateURL", meta_txt)
+                    self.assertNotIn("function buildUI", meta_txt)
+                with urllib.request.urlopen(f"{base}/pixel-photo-sync.user.js", timeout=10) as uresp:
+                    user_txt = uresp.read().decode("utf-8")
+                    self.assertEqual(uresp.status, 200)
+                    self.assertIn("@downloadURL", user_txt)
+                    self.assertIn("function buildUI", user_txt)
                 code_bad, _ = req("GET", "/api/v1/status?with_device=0", token="wrong")
                 self.assertEqual(code_bad, 401)
 
