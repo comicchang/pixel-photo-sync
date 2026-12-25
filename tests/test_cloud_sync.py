@@ -1977,10 +1977,12 @@ class TestRedTeamRegressions(unittest.TestCase):
                         }
                     ],
                 }
-                code_up, up = req("POST", "/api/v1/inventory?apply=0", body=inv_ok)
+                code_up, up = req("POST", "/api/v1/inventory?apply=0&with_plan=1", body=inv_ok)
                 self.assertEqual(code_up, 200)
                 self.assertEqual(up["import_result"]["total_skipped"], 1)
                 self.assertEqual(up["import_result"]["applied_skipped"], 0)
+                self.assertIn("plan", up)
+                self.assertEqual(up["cleanup_summary"]["total_to_trash"], 0)
 
                 code_ap, ap = req("POST", "/api/v1/import-apply", body={"account": "alice", "google_email": "alice@example.com"})
                 self.assertEqual(code_ap, 200)

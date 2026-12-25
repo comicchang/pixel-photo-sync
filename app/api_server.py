@@ -312,6 +312,7 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
 
                     apply_flag = qs.get("apply", ["0"])[0].lower() in ("1", "true", "yes")
                     skip_quota = qs.get("skip_quota_consuming", ["0"])[0].lower() in ("1", "true", "yes")
+                    with_plan = qs.get("with_plan", ["0"])[0].lower() in ("1", "true", "yes")
                     db = ProgressDB(cfg.db_path)
                     try:
                         imp_res = import_cloud_inventory(
@@ -325,16 +326,24 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                     finally:
                         db.close()
 
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "ok": True,
-                            "account": acc.name,
-                            "google_email": acc.google_email,
-                            "saved_file": latest_path.name,
-                            "import_result": imp_res,
-                        },
-                    )
+                    resp_payload: dict[str, Any] = {
+                        "ok": True,
+                        "account": acc.name,
+                        "google_email": acc.google_email,
+                        "saved_file": latest_path.name,
+                        "import_result": imp_res,
+                    }
+                    if with_plan:
+                        plan_res = plan_cloud_cleanup(
+                            account_name=acc.name,
+                            inventory_path=latest_path,
+                            out_dir=cfg.data_dir / "cleanup",
+                            expected_email=acc.google_email,
+                        )
+                        resp_payload["cleanup_summary"] = plan_res["summary"]
+                        resp_payload["plan"] = json.loads(Path(plan_res["plan_path"]).read_text(encoding="utf-8"))
+
+                    self._send_json(HTTPStatus.OK, resp_payload)
                 except OverflowError as exc:
                     self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
                 except (KeyError, ValueError, json.JSONDecodeError) as exc:

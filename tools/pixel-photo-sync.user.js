@@ -1,12 +1,12 @@
 // ==UserScript==
-// @name         Pixel Photo Sync — Google Photos 提取 / 跳过 / 清理一体化助手
+// @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.0.0
-// @description  支持 Google Photos 多账号 (/u/0/, /u/1/, /u/2/...) 自动识别邮箱与群晖账号映射，直连群晖 Docker 局域网 API（共用单 Token 或内网免 Token）一站式完成：提取全库清单 → 自动跳过已备份 → 生成清理计划 → 待删复核相册 → 60天回收站 / 一键还原（全程免拷文件，严禁且不含永久删除接口）。
+// @version      2.1.0
+// @description  两步极简操作：① 一键扫描同步（自动识别多账号 /u/N/、更新跳过标记、实时算出待清理项）→ ② 生成复核相册 → 移入 60 天回收站（支持撤销还原，全程免拷文件）。
 // @author       pixel-photo-sync
 // @match        https://photos.google.com/*
 // @grant        GM.xmlHttpRequest
-// @grant        GM_xmlhttpRequest
+// @grant        GM_xmlHttpRequest
 // @grant        GM.getValue
 // @grant        GM_getValue
 // @grant        GM.setValue
@@ -29,7 +29,7 @@
   const DEFAULT_API_URL = "http://192.0.2.10:8765";
   const KEY_API_URL = "pixel_sync_api_url_v2";
   const KEY_API_TOKEN = "pixel_sync_api_token_v2";
-  const KEY_EMAIL_MAP = "pixel_sync_email_to_account_v1";
+  const KEY_LAST_TRASHED_PREFIX = "pixel_sync_last_trashed_v2_";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   async function gmGet(key, fallback = "") {
@@ -43,7 +43,7 @@
         return v == null ? fallback : String(v);
       }
     } catch (_) {
-      // fall back to localStorage
+      // fallback
     }
     try {
       const v = window.localStorage.getItem(key);
@@ -64,7 +64,7 @@
         return;
       }
     } catch (_) {
-      // fall back to localStorage
+      // fallback
     }
     try {
       window.localStorage.setItem(key, String(value));
@@ -91,15 +91,9 @@
         headers,
         data,
         timeout,
-        onload: (resp) => {
-          resolve({ status: resp.status, responseText: resp.responseText || "" });
-        },
-        onerror: (err) => {
-          reject(new Error(`无法连接群晖 API (${url})：${err?.error || "网络不可达或被插件拦截 @connect"}`));
-        },
-        ontimeout: () => {
-          reject(new Error(`连接群晖 API 超时 (${url})`));
-        },
+        onload: (resp) => resolve({ status: resp.status, responseText: resp.responseText || "" }),
+        onerror: (err) => reject(new Error(`无法连接群晖 API (${url})：${err?.error || "网络不可达或未允许 @connect"}`)),
+        ontimeout: () => reject(new Error(`连接群晖 API 超时 (${url})`)),
       });
     });
   }
@@ -147,18 +141,12 @@
       headers["Content-Type"] = "application/json; charset=utf-8";
       data = typeof bodyObj === "string" ? bodyObj : JSON.stringify(bodyObj);
     }
-    const resp = await gmRequest({
-      method,
-      url: `${base}${path}`,
-      headers,
-      data,
-      timeout,
-    });
+    const resp = await gmRequest({ method, url: `${base}${path}`, headers, data, timeout });
     let parsed = null;
     try {
       parsed = resp.responseText ? JSON.parse(resp.responseText) : {};
     } catch (_) {
-      throw new Error(`群晖 API 返回非 JSON (HTTP ${resp.status}): ${resp.responseText.slice(0, 160)}`);
+      throw new Error(`群晖 API 返回非 JSON (HTTP ${resp.status}): ${resp.responseText.slice(0, 140)}`);
     }
     if (resp.status < 200 || resp.status >= 300 || parsed?.ok === false) {
       throw new Error(parsed?.error || `群晖 API 错误 (HTTP ${resp.status})`);
@@ -168,9 +156,7 @@
 
   async function photosRpc(rpcid, requestData, attempt = 1, retryBaseMs = 2000) {
     const g = getWiz();
-    if (!g) {
-      throw new Error("未检测到 Google Photos 登录态 (WIZ_global_data)，请刷新主图库页后重试。");
-    }
+    if (!g) throw new Error("未检测到 Google Photos 登录态，请刷新页面后重试。");
     const wrapped = [[[rpcid, JSON.stringify(requestData), null, "generic"]]];
     const body = `f.req=${encodeURIComponent(JSON.stringify(wrapped))}&at=${encodeURIComponent(g.SNlM0e)}&`;
     const qs = new URLSearchParams({
@@ -197,7 +183,7 @@
     }
     const text = await resp.text();
     if (!text.includes("wrb.fr") && !text.includes("er")) {
-      throw new Error(`RPC ${rpcid} 返回非 batchexecute 响应（可能登录态已过期，请刷新页面重登）。`);
+      throw new Error(`RPC ${rpcid} 登录态可能已过期，请刷新页面后重试。`);
     }
     for (const line of text.split("\n")) {
       if (!line.startsWith("[")) continue;
@@ -210,45 +196,36 @@
       for (const chunk of arr) {
         if (!Array.isArray(chunk)) continue;
         if (chunk[0] === "er" && chunk[1] === rpcid) {
-          throw new Error(`RPC ${rpcid} 服务端拒绝: code=${chunk[5]} raw=${JSON.stringify(chunk).slice(0, 200)}`);
+          throw new Error(`RPC ${rpcid} 服务端拒绝 (code=${chunk[5]})`);
         }
         if (chunk[0] === "wrb.fr" && chunk[1] === rpcid) {
           if (typeof chunk[2] !== "string") {
-            throw new Error(`RPC ${rpcid} 响应载荷为空/异常: ${JSON.stringify(chunk).slice(0, 200)}`);
+            throw new Error(`RPC ${rpcid} 响应载荷为空`);
           }
           return JSON.parse(chunk[2]);
         }
       }
     }
-    throw new Error(`RPC ${rpcid} 未解析到有效 wrb.fr 载荷，拒绝静默截断。`);
+    throw new Error(`RPC ${rpcid} 未收到有效响应`);
   }
 
   function validateCleanupPlan(plan, signedInEmail) {
-    if (!plan || typeof plan !== "object") {
-      throw new Error("清理计划不是有效 JSON 对象。");
-    }
+    if (!plan || typeof plan !== "object") throw new Error("清理计划格式无效。");
     if (!Array.isArray(plan.trash_dedup_keys) || !Array.isArray(plan.trash_media_keys) || !Array.isArray(plan.actions)) {
-      throw new Error("清理计划缺少 trash_dedup_keys / trash_media_keys / actions 数组。");
+      throw new Error("清理计划缺少必要键数组。");
     }
     const maxAgeDays = Number(plan.max_age_days);
     const genEpoch = Number(plan.generated_epoch);
     if (!Number.isFinite(maxAgeDays) || maxAgeDays <= 0 || maxAgeDays > 30 || !Number.isFinite(genEpoch) || genEpoch <= 0) {
-      throw new Error(`清理计划缺少有效时间戳/有效期字段 (generated_epoch=${plan.generated_epoch})。`);
+      throw new Error("清理计划缺少有效时间戳。");
     }
     const ageDays = (Date.now() / 1000 - genEpoch) / 86400;
     if (ageDays < -0.5 || ageDays > maxAgeDays) {
-      throw new Error(`清理计划已过期 (${ageDays.toFixed(1)} 天，允许 <= ${maxAgeDays} 天)，请重新提取清单！`);
+      throw new Error(`清理计划已过期 (${ageDays.toFixed(1)} 天)，请重新点「一键扫描同步」。`);
     }
-    if (!plan.inventory_exported_at) {
-      throw new Error("清理计划缺少必填的 inventory_exported_at 字段。");
-    }
-    const invMs = Date.parse(plan.inventory_exported_at);
-    if (!Number.isFinite(invMs)) {
-      throw new Error(`inventory_exported_at 格式无效: ${plan.inventory_exported_at}`);
-    }
-    const invAgeDays = (Date.now() - invMs) / (86400 * 1000);
-    if (invAgeDays < -0.5 || invAgeDays > maxAgeDays) {
-      throw new Error(`源云端清单已过期 (${invAgeDays.toFixed(1)} 天，允许 <= ${maxAgeDays} 天)，请重新提取！`);
+    const invMs = Date.parse(plan.inventory_exported_at || "");
+    if (!Number.isFinite(invMs) || (Date.now() - invMs) / (86400 * 1000) > maxAgeDays) {
+      throw new Error("源清单已过期，请重新点「一键扫描同步」。");
     }
     const expectedTotal = Number(plan.summary?.total_to_trash ?? -1);
     if (
@@ -259,23 +236,16 @@
       plan.trash_media_keys.some((k) => !k) ||
       plan.trash_dedup_keys.some((k) => !k)
     ) {
-      throw new Error(
-        `键集合校验失败：expected=${expectedTotal}, actions=${plan.actions.length}, mediaKeys=${plan.trash_media_keys.length}, dedupKeys=${plan.trash_dedup_keys.length}`
-      );
+      throw new Error("清理计划键集合校验失败。");
     }
     for (let i = 0; i < expectedTotal; i += 1) {
       if (plan.actions[i]?.trash?.mediaKey !== plan.trash_media_keys[i] || plan.actions[i]?.trash?.dedupKey !== plan.trash_dedup_keys[i]) {
-        throw new Error(`第 ${i} 项 actions 与键数组不一致，拒绝执行！`);
+        throw new Error(`第 ${i} 项键不一致，拒绝执行。`);
       }
     }
     const planEmail = String(plan.google_email || "").trim();
-    if (!planEmail || !signedInEmail) {
-      throw new Error(`账号邮箱校验缺失：plan="${planEmail || "空"}", 当前登录="${signedInEmail || "空"}"。`);
-    }
-    if (signedInEmail.toLowerCase() !== planEmail.toLowerCase()) {
-      throw new Error(
-        `账号邮箱不匹配！当前标签页登录 "${signedInEmail}"，但计划归属 "${planEmail}" (${plan.account})。请切到对应账号标签页！`
-      );
+    if (!planEmail || !signedInEmail || signedInEmail.toLowerCase() !== planEmail.toLowerCase()) {
+      throw new Error(`账号不匹配：当前登录 "${signedInEmail || "空"}"，计划归属 "${planEmail || "空"}"。`);
     }
     return {
       account: String(plan.account || ""),
@@ -290,30 +260,24 @@
 
   async function extractCloudInventory(accountLabel, onProgress, shouldAbort) {
     if (!isMainLibraryRoot()) {
-      throw new Error(`请先切换到当前账号的主图库首页 (${getUserPrefix() || ""}/) 再提取，当前路径为 ${window.location.pathname}`);
+      throw new Error(`请先点黄色按钮回到主图库首页 (${getUserPrefix() || ""}/) 再扫描。`);
     }
     const signedInEmail = getSignedInEmail();
-    if (!signedInEmail) {
-      throw new Error("无法读取当前登录 Google 邮箱 (WIZ_global_data.oPEP7c)，请刷新页面后重试。");
-    }
+    if (!signedInEmail) throw new Error("未读取到当前登录邮箱，请刷新页面。");
     const cleanAccount = String(accountLabel || "").trim();
-    if (!/^[A-Za-z0-9_-]+$/.test(cleanAccount)) {
-      throw new Error("当前 Google 邮箱未匹配到本地账号，请检查群晖 profiles.json 或离线模式账号名。");
-    }
+    if (!/^[A-Za-z0-9_-]+$/.test(cleanAccount)) throw new Error("当前邮箱未匹配到本地账号。");
 
     const itemsByKey = new Map();
     const seenPageIds = new Set();
     let pageId = null;
     let pageNum = 0;
 
-    onProgress(4, `开始只读扫描图库 (${cleanAccount} ↔ ${signedInEmail})...`);
+    onProgress(5, `正在扫描云端图库 (${cleanAccount})...`);
     while (true) {
-      if (shouldAbort()) throw new Error("已手动取消提取。");
+      if (shouldAbort()) throw new Error("已取消扫描。");
       pageNum += 1;
       const data = await photosRpc("lcxiM", [pageId, null, 500, null, 1, 3], 1, 2000);
-      if (!Array.isArray(data)) {
-        throw new Error(`lcxiM 第 ${pageNum} 页返回结构异常，中止提取。`);
-      }
+      if (!Array.isArray(data)) throw new Error(`第 ${pageNum} 页返回异常。`);
       const list = Array.isArray(data[0]) ? data[0] : [];
       for (const raw of list) {
         const mediaKey = raw?.[0];
@@ -343,15 +307,11 @@
           isOwned,
         });
       }
-      onProgress(Math.min(42, 4 + Math.floor(pageNum * 0.6)), `索引第 ${pageNum} 页完成，已收集 ${itemsByKey.size} 条...`);
+      onProgress(Math.min(42, 5 + Math.floor(pageNum * 0.6)), `索引扫描：已发现 ${itemsByKey.size} 条...`);
       const nextPage = data[1] || null;
-      if (list.length === 0 && nextPage) {
-        throw new Error(`lcxiM 第 ${pageNum} 页返回空列表但仍有 nextPage，拒绝静默截断。`);
-      }
+      if (list.length === 0 && nextPage) throw new Error("扫描结果异常中断，拒绝截断。");
       if (!nextPage) break;
-      if (seenPageIds.has(nextPage)) {
-        throw new Error(`lcxiM 检测到重复 pageId，中止防止死循环。`);
-      }
+      if (seenPageIds.has(nextPage)) throw new Error("检测到重复分页，已中止。");
       seenPageIds.add(nextPage);
       pageId = nextPage;
       await sleep(250);
@@ -366,43 +326,33 @@
     ];
     let enrichedCount = 0;
     for (let i = 0; i < allKeys.length; i += BATCH) {
-      if (shouldAbort()) throw new Error("已手动取消提取。");
+      if (shouldAbort()) throw new Error("已取消扫描。");
       const chunk = allKeys.slice(i, i + BATCH);
       const req = [[[chunk.map((k) => [k])], [emptyFlags]]];
       const resp = await photosRpc("EWgK9e", req, 1, 2000);
       const details = resp?.[0]?.[1];
-      if (!Array.isArray(details)) {
-        throw new Error(`EWgK9e 批次 ${i}-${i + chunk.length} 返回结构异常，拒绝产出残缺清单。`);
-      }
+      if (!Array.isArray(details)) throw new Error("详情补齐返回异常，拒绝提交残缺清单。");
       for (const d of details) {
-        const mk = d?.[0];
-        const target = itemsByKey.get(mk);
-        if (!target) continue;
+        const target = itemsByKey.get(d?.[0]);
         const meta = d?.[1];
-        if (!Array.isArray(meta)) continue;
+        if (!target || !Array.isArray(meta)) continue;
         const quotaTail = meta?.at?.(-1);
         const fileName = typeof meta?.[3] === "string" && meta[3].trim() ? meta[3].trim() : null;
-        const sizeVal =
-          typeof meta?.[9] === "number" && Number.isFinite(meta[9]) && meta[9] >= 0 && meta[9] < 1e12
-            ? meta[9]
-            : null;
+        const sizeVal = typeof meta?.[9] === "number" && Number.isFinite(meta[9]) && meta[9] >= 0 && meta[9] < 1e12 ? meta[9] : null;
         target.fileName = fileName;
         target.size = sizeVal;
         target.takesUpSpace = quotaTail?.[0] == null ? null : quotaTail[0] === 1;
         target.spaceTaken = quotaTail?.[1] ?? null;
         target.isOriginalQuality = quotaTail?.[2] === 2 ? true : quotaTail?.[2] === 1 ? false : null;
-        if (fileName !== null && sizeVal !== null) {
-          enrichedCount += 1;
-        }
+        if (fileName !== null && sizeVal !== null) enrichedCount += 1;
       }
       const done = Math.min(i + BATCH, allKeys.length);
-      const pct = 45 + Math.round((done / Math.max(1, allKeys.length)) * 43);
-      onProgress(pct, `详情补齐：${done} / ${allKeys.length}（已补齐 ${enrichedCount}）`);
+      onProgress(45 + Math.round((done / Math.max(1, allKeys.length)) * 42), `读取详情：${done} / ${allKeys.length}...`);
       await sleep(350);
     }
 
     if (allKeys.length > 0 && enrichedCount < allKeys.length * 0.95) {
-      throw new Error(`详情补齐严重缺失 (${enrichedCount}/${allKeys.length})，拒绝提交残缺清单。`);
+      throw new Error(`详情补齐率偏低 (${enrichedCount}/${allKeys.length})，已中止防误判。`);
     }
 
     return {
@@ -432,78 +382,67 @@
 
   async function runCleanup(plan, mode, onProgress, shouldAbort) {
     if (!isMainLibraryRoot()) {
-      throw new Error(`请先切换到当前账号主图库首页 (${getUserPrefix() || ""}/) 再执行清理。`);
+      throw new Error(`请先回到主图库首页 (${getUserPrefix() || ""}/) 再操作。`);
     }
     const signedInEmail = getSignedInEmail();
     const info = validateCleanupPlan(plan, signedInEmail);
     if (info.total <= 0) {
-      onProgress(100, "当前没有待移入回收站的项目（0 项）。");
-      return;
+      onProgress(100, "当前没有待清理项。");
+      return false;
     }
 
     if (mode === "album") {
-      if (
-        !window.confirm(
-          `当前 Google 账号：${signedInEmail}\n计划目标账号：${info.account}\n确认将 ${info.total} 项加入待审复核相册？（0 删除风险，不会删除任何照片）`
-        )
-      ) {
-        onProgress(0, "已取消创建待审相册。");
-        return;
+      if (!window.confirm(`账号：${signedInEmail} (${info.account})\n将 ${info.total} 项加入待删复核相册（不会删除任何照片），继续？`)) {
+        onProgress(0, "已取消。");
+        return false;
       }
-      const albumName = `PixelSync-待删复核-${info.account || "acc"}-${new Date().toISOString().slice(0, 10)}`;
-      onProgress(5, `正在创建待审相册 "${albumName}"...`);
+      const albumName = `PixelSync-待删复核-${info.account}-${new Date().toISOString().slice(0, 10)}`;
+      onProgress(10, `正在创建相册 "${albumName}"...`);
       const created = await photosRpc("OXvT9d", [albumName, null, 2], 1, 3000);
       const albumKey = created?.[0]?.[0];
-      if (typeof albumKey !== "string" || !albumKey) {
-        throw new Error(`创建待审相册失败: ${JSON.stringify(created).slice(0, 200)}`);
-      }
+      if (typeof albumKey !== "string" || !albumKey) throw new Error("创建待审相册失败。");
       const keys = plan.trash_media_keys;
       for (let i = 0; i < keys.length; i += 200) {
-        if (shouldAbort()) throw new Error("已手动中止加入相册。");
+        if (shouldAbort()) throw new Error("已中止。");
         const batch = keys.slice(i, i + 200);
         const res = await photosRpc("E1Cajb", [batch, albumKey], 1, 3000);
-        if (!Array.isArray(res) || res.length === 0) {
-          throw new Error(`E1Cajb 批次 ${i}-${i + batch.length} 响应异常，已中止！`);
-        }
+        if (!Array.isArray(res) || res.length === 0) throw new Error("加入相册返回异常，已中止。");
         const done = Math.min(i + 200, keys.length);
-        onProgress(10 + Math.round((done / keys.length) * 90), `已加入待审相册 "${albumName}"：${done} / ${keys.length}`);
+        onProgress(15 + Math.round((done / keys.length) * 85), `加入复核相册：${done} / ${keys.length}`);
         await sleep(1000);
       }
-      onProgress(100, `✅ 全部 ${keys.length} 项已加入待审相册 "${albumName}"（未删除照片）。复核无误后可点击「移入 60 天回收站」。`);
-      return;
+      onProgress(100, `✅ 已建相册 "${albumName}"（${keys.length} 项，未删除）。抽查无误后点下方红色按钮移入回收站。`);
+      return true;
     }
 
     if (mode === "trash" || mode === "restore") {
       const keys = plan.trash_dedup_keys;
-      const actionLabel = mode === "trash" ? "移入 60 天回收站" : "从回收站一键还原";
+      const label = mode === "trash" ? "移入 60 天回收站" : "从回收站还原";
       if (
         !window.confirm(
-          `⚠️ 账号与相册复核确认！\n当前浏览器登录：${signedInEmail}\n计划目标账号：${info.account}\n共 ${keys.length} 项将执行【${actionLabel}】。\n${mode === "trash" ? "请确保已通过「待删复核相册」目视抽查无误（60 天内可随时一键还原）。" : ""}\n是否继续？`
+          `账号核对：${signedInEmail} (${info.account})\n确认对这 ${keys.length} 项执行【${label}】？${mode === "trash" ? "\n（进入回收站保留 60 天，随时可点下方撤销还原）" : ""}`
         )
       ) {
-        onProgress(0, `已取消【${actionLabel}】。`);
-        return;
+        onProgress(0, "已取消。");
+        return false;
       }
       for (let i = 0; i < keys.length; i += 100) {
-        if (shouldAbort()) throw new Error(`已手动中止【${actionLabel}】（已完成前 ${i} 项）。`);
+        if (shouldAbort()) throw new Error(`已中止（已处理前 ${i} 项）。`);
         const batch = keys.slice(i, i + 100);
         const req = mode === "trash" ? [null, 1, batch, 3] : [null, 3, batch, 2];
         const res = await photosRpc("XwAOJf", req, 1, 3000);
-        if (!Array.isArray(res) || res.length === 0) {
-          throw new Error(`XwAOJf (${actionLabel}) 批次 ${i}-${i + batch.length} 响应异常，已中止！`);
-        }
+        if (!Array.isArray(res) || res.length === 0) throw new Error(`${label}返回异常，已中止。`);
         const done = Math.min(i + 100, keys.length);
-        onProgress(Math.round((done / keys.length) * 100), `${actionLabel}已确认：${done} / ${keys.length}`);
+        onProgress(Math.round((done / keys.length) * 100), `${label}：${done} / ${keys.length}`);
         await sleep(1500);
       }
-      onProgress(100, `✅ 全部 ${keys.length} 项【${actionLabel}】已完成！刷新页面即可看到回收站变化。`);
-      return;
+      onProgress(100, `✅ 全部 ${keys.length} 项已完成【${label}】！`);
+      return true;
     }
-
-    throw new Error(`未知清理模式: ${mode}`);
+    return false;
   }
 
-  // ===== Floating UI (DOM-only, zero innerHTML) =====
+  // ===== Ultra-Simple 2-Step Floating UI =====
   async function buildUI() {
     if (document.getElementById("pixel-sync-root")) return;
 
@@ -540,8 +479,8 @@
     const panel = document.createElement("div");
     Object.assign(panel.style, {
       display: "none",
-      width: "390px",
-      maxHeight: "86vh",
+      width: "360px",
+      maxHeight: "84vh",
       overflowY: "auto",
       background: "#202124",
       border: "1px solid #3c4043",
@@ -549,21 +488,6 @@
       padding: "14px",
       boxShadow: "0 10px 34px rgba(0,0,0,0.55)",
     });
-
-    // Header
-    const header = document.createElement("div");
-    Object.assign(header.style, {
-      display: "flex",
-      justifyContent: "space-between",
-      alignItems: "center",
-      marginBottom: "10px",
-    });
-    const title = document.createElement("div");
-    title.textContent = "Pixel Photo Sync v2";
-    title.style.fontWeight = "700";
-    title.style.fontSize = "14px";
-    const hdrActions = document.createElement("div");
-    Object.assign(hdrActions.style, { display: "flex", gap: "8px", alignItems: "center" });
 
     function mkIconBtn(txt, tip) {
       const b = document.createElement("button");
@@ -581,29 +505,74 @@
       return b;
     }
 
-    const refreshBtn = mkIconBtn("↻", "刷新群晖状态与多账号映射");
-    const settingsBtn = mkIconBtn("⚙️", "配置群晖 API 地址与共享 Token");
-    const closeBtn = mkIconBtn("✕", "收起面板");
+    function mkBtn(text, bg) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      Object.assign(b.style, {
+        width: "100%",
+        padding: "9px 12px",
+        borderRadius: "8px",
+        border: "none",
+        background: bg,
+        color: "#fff",
+        fontWeight: "600",
+        cursor: "pointer",
+        marginBottom: "6px",
+        fontSize: "13px",
+      });
+      return b;
+    }
+
+    function mkLinkBtn(text, color = "#8ab4f8") {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      Object.assign(b.style, {
+        background: "transparent",
+        border: "none",
+        color,
+        fontSize: "12px",
+        cursor: "pointer",
+        padding: "3px 0",
+        textDecoration: "underline",
+        textAlign: "left",
+      });
+      return b;
+    }
+
+    function setBtnEnabled(btn, enabled) {
+      btn.disabled = !enabled;
+      btn.style.opacity = enabled ? "1" : "0.4";
+      btn.style.cursor = enabled ? "pointer" : "not-allowed";
+    }
+
+    // Header
+    const header = document.createElement("div");
+    Object.assign(header.style, { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" });
+    const title = document.createElement("div");
+    title.textContent = "Pixel Photo Sync";
+    title.style.fontWeight = "700";
+    title.style.fontSize = "14px";
+    const hdrActions = document.createElement("div");
+    Object.assign(hdrActions.style, { display: "flex", gap: "8px" });
+    const refreshBtn = mkIconBtn("↻", "刷新群晖状态");
+    const settingsBtn = mkIconBtn("⚙️", "群晖 API 设置");
+    const closeBtn = mkIconBtn("✕", "收起");
     hdrActions.append(refreshBtn, settingsBtn, closeBtn);
     header.append(title, hdrActions);
 
     // Settings drawer
     const settingsBox = document.createElement("div");
-    Object.assign(settingsBox.style, {
-      display: "none",
-      background: "#2d2e31",
-      borderRadius: "8px",
-      padding: "10px",
-      marginBottom: "10px",
-    });
+    Object.assign(settingsBox.style, { display: "none", background: "#2d2e31", borderRadius: "8px", padding: "10px", marginBottom: "10px" });
     const urlInput = document.createElement("input");
     urlInput.type = "text";
     urlInput.value = apiUrl;
-    urlInput.placeholder = "群晖 API 地址，如 http://192.0.2.10:8765";
+    urlInput.placeholder = "群晖 API 地址 (http://192.0.2.10:8765)";
     const tokenInput = document.createElement("input");
     tokenInput.type = "password";
     tokenInput.value = apiToken;
-    tokenInput.placeholder = "共享 API Token（内网免 Token 模式可留空）";
+    tokenInput.placeholder = "共享 API Token（免 Token 模式留空）";
     for (const inp of [urlInput, tokenInput]) {
       Object.assign(inp.style, {
         width: "100%",
@@ -617,187 +586,73 @@
         fontSize: "12px",
       });
     }
-    const saveCfgBtn = document.createElement("button");
-    saveCfgBtn.type = "button";
-    saveCfgBtn.textContent = "保存设置（所有 Google 账号共用）";
-    Object.assign(saveCfgBtn.style, {
-      width: "100%",
-      padding: "7px",
-      borderRadius: "6px",
-      border: "none",
-      background: "#1a73e8",
-      color: "#fff",
-      fontWeight: "600",
-      cursor: "pointer",
-      fontSize: "12px",
-    });
+    const saveCfgBtn = mkBtn("保存设置（多账号共用）", "#1a73e8");
+    saveCfgBtn.style.marginBottom = "0";
     settingsBox.append(urlInput, tokenInput, saveCfgBtn);
 
-    // Account + Server status card
+    // Compact status card
     const statusCard = document.createElement("div");
     Object.assign(statusCard.style, {
       background: "#2d2e31",
       borderRadius: "8px",
       padding: "9px 10px",
-      marginBottom: "8px",
+      marginBottom: "10px",
       lineHeight: "1.5",
       fontSize: "12px",
       whiteSpace: "pre-wrap",
       wordBreak: "break-word",
     });
 
-    const jumpBtn = document.createElement("button");
-    jumpBtn.type = "button";
-    jumpBtn.textContent = "跳转到当前账号主图库首页";
-    Object.assign(jumpBtn.style, {
-      display: "none",
-      width: "100%",
-      marginBottom: "8px",
-      padding: "7px",
-      borderRadius: "6px",
-      border: "1px solid #fbbc04",
-      background: "#3b3214",
-      color: "#fde293",
-      cursor: "pointer",
-      fontWeight: "600",
-      fontSize: "12px",
-    });
+    const jumpBtn = mkBtn("先回到当前账号主图库首页", "#3b3214");
+    jumpBtn.style.display = "none";
+    jumpBtn.style.color = "#fde293";
+    jumpBtn.style.border = "1px solid #fbbc04";
     jumpBtn.addEventListener("click", () => {
       window.location.href = `${getUserPrefix() || ""}/`;
     });
 
-    function mkSection(labelText) {
-      const box = document.createElement("div");
-      Object.assign(box.style, {
-        borderTop: "1px solid #3c4043",
-        paddingTop: "10px",
-        marginTop: "10px",
-      });
-      const lbl = document.createElement("div");
-      lbl.textContent = labelText;
-      Object.assign(lbl.style, { fontWeight: "600", marginBottom: "7px", color: "#8ab4f8", fontSize: "12.5px" });
-      box.appendChild(lbl);
-      return box;
-    }
+    // === MAIN BUTTON 1: One-click Scan + Auto-Skip + Refresh Cleanup Count ===
+    const scanSyncBtn = mkBtn("① 一键扫描同步（更新跳过 + 查待清理）", "#1a73e8");
 
-    function mkBtn(text, bg) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = text;
-      Object.assign(b.style, {
-        width: "100%",
-        padding: "8px 10px",
-        borderRadius: "7px",
-        border: "none",
-        background: bg,
-        color: "#fff",
-        fontWeight: "600",
-        cursor: "pointer",
-        marginBottom: "6px",
-        fontSize: "12.5px",
-      });
-      return b;
-    }
-
-    function setBtnEnabled(btn, enabled) {
-      btn.disabled = !enabled;
-      btn.style.opacity = enabled ? "1" : "0.42";
-      btn.style.cursor = enabled ? "pointer" : "not-allowed";
-    }
-
-    // Section 1: Extract + Upload + Import Skip
-    const secExtract = mkSection("① 提取云端清单 → 直传群晖跳过已备份");
-    const skipQuotaLabel = document.createElement("label");
-    Object.assign(skipQuotaLabel.style, {
-      display: "flex",
-      alignItems: "center",
-      gap: "6px",
-      marginBottom: "7px",
-      fontSize: "12px",
-      color: "#bdc1c6",
-      cursor: "pointer",
-    });
-    const skipQuotaChk = document.createElement("input");
-    skipQuotaChk.type = "checkbox";
-    skipQuotaChk.checked = false;
-    skipQuotaLabel.append(skipQuotaChk, document.createTextNode("同时跳过「占空间」旧照（不勾选则保留经 Pixel 洗白零配额）"));
-
-    const extractSyncBtn = mkBtn("提取并直传群晖预检（免拷文件）", "#1a73e8");
-    const applySkipBtn = mkBtn("应用跳过标记到群晖 SQLite", "#188038");
-    setBtnEnabled(applySkipBtn, false);
-
-    const importSummaryBox = document.createElement("div");
-    Object.assign(importSummaryBox.style, {
+    const resultCard = document.createElement("div");
+    Object.assign(resultCard.style, {
       display: "none",
       background: "#2d2e31",
-      borderRadius: "6px",
-      padding: "7px 9px",
-      marginBottom: "6px",
+      borderRadius: "8px",
+      padding: "9px 10px",
+      marginBottom: "8px",
       fontSize: "12px",
-      lineHeight: "1.45",
+      lineHeight: "1.5",
       whiteSpace: "pre-wrap",
-      color: "#81c995",
-    });
-
-    const dlOnlyBtn = mkBtn("仅下载本地 .json 备份（可选）", "#3c4043");
-    secExtract.append(skipQuotaLabel, extractSyncBtn, importSummaryBox, applySkipBtn, dlOnlyBtn);
-
-    // Section 2 & 3: Pull Cleanup Plan + Execute Cleanup
-    const secClean = mkSection("② 拉取清理计划 & ③ 分批清理重复/旧静态图");
-    const pullPlanBtn = mkBtn("从群晖生成并拉取清理计划", "#7b1fa2");
-
-    const planSummaryBox = document.createElement("div");
-    Object.assign(planSummaryBox.style, {
-      background: "#2d2e31",
-      borderRadius: "6px",
-      padding: "7px 9px",
-      marginBottom: "7px",
-      fontSize: "12px",
-      color: "#bdc1c6",
-      lineHeight: "1.45",
-      whiteSpace: "pre-wrap",
-      maxHeight: "150px",
+      maxHeight: "155px",
       overflowY: "auto",
     });
-    planSummaryBox.textContent = "点击上方按钮直接从群晖拉取当前账号清理计划（基于最近已上传的清单）。";
 
-    const albumBtn = mkBtn("① 生成待删复核相册（0 删除风险）", "#188038");
-    const trashBtn = mkBtn("② 移入 60 天回收站（可还原）", "#d93025");
-    const restoreBtn = mkBtn("③ 从回收站一键还原", "#5f6368");
-    for (const b of [albumBtn, trashBtn, restoreBtn]) setBtnEnabled(b, false);
+    // === MAIN BUTTON 2: Guided Cleanup Action (adapts automatically!) ===
+    const cleanupArea = document.createElement("div");
+    cleanupArea.style.display = "none";
+    const primaryCleanBtn = mkBtn("② 生成复核相册（不删照片）", "#188038");
+    const secondaryLinkRow = document.createElement("div");
+    Object.assign(secondaryLinkRow.style, { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" });
+    const directTrashLink = mkLinkBtn("跳过相册，直接移入回收站", "#f28b82");
+    const openTrashLink = mkLinkBtn("打开回收站查看", "#8ab4f8");
+    openTrashLink.style.display = "none";
+    openTrashLink.addEventListener("click", () => {
+      window.open(`${getUserPrefix() || ""}/trash`, "_blank");
+    });
+    secondaryLinkRow.append(directTrashLink, openTrashLink);
+    cleanupArea.append(primaryCleanBtn, secondaryLinkRow);
 
-    // Collapsible offline file fallback
-    const offlineDetails = document.createElement("details");
-    offlineDetails.style.marginTop = "4px";
-    const offlineSum = document.createElement("summary");
-    offlineSum.textContent = "离线兜底：手动选择本地 cleanup_plan_*.json";
-    Object.assign(offlineSum.style, { fontSize: "11.5px", color: "#9aa0a6", cursor: "pointer" });
-    const fileInput = document.createElement("input");
-    fileInput.type = "file";
-    fileInput.accept = ".json,application/json";
-    Object.assign(fileInput.style, { width: "100%", marginTop: "6px", color: "#bdc1c6", fontSize: "11.5px" });
-    offlineDetails.append(offlineSum, fileInput);
-
-    secClean.append(pullPlanBtn, planSummaryBox, albumBtn, trashBtn, restoreBtn, offlineDetails);
+    // Undo bar (persisted across reloads for last trashed batch!)
+    const undoBtn = mkLinkBtn("", "#fde293");
+    undoBtn.style.display = "none";
+    undoBtn.style.marginBottom = "6px";
 
     // Progress + Abort + Log
-    const progWrap = document.createElement("div");
-    Object.assign(progWrap.style, { marginTop: "10px", borderTop: "1px solid #3c4043", paddingTop: "8px" });
     const barBg = document.createElement("div");
-    Object.assign(barBg.style, {
-      height: "6px",
-      borderRadius: "999px",
-      background: "#3c4043",
-      overflow: "hidden",
-      marginBottom: "6px",
-    });
+    Object.assign(barBg.style, { height: "5px", borderRadius: "999px", background: "#3c4043", overflow: "hidden", marginTop: "6px", marginBottom: "6px" });
     const barFill = document.createElement("div");
-    Object.assign(barFill.style, {
-      width: "0%",
-      height: "100%",
-      background: "#8ab4f8",
-      transition: "width 0.2s ease",
-    });
+    Object.assign(barFill.style, { width: "0%", height: "100%", background: "#8ab4f8", transition: "width 0.2s ease" });
     barBg.appendChild(barFill);
 
     const abortBtn = mkBtn("停止当前任务", "#ea8600");
@@ -810,24 +665,51 @@
       padding: "7px 8px",
       fontSize: "11.5px",
       lineHeight: "1.45",
-      maxHeight: "120px",
+      maxHeight: "96px",
       overflowY: "auto",
       color: "#bdc1c6",
       whiteSpace: "pre-wrap",
       wordBreak: "break-word",
     });
-    logBox.textContent = "就绪。";
-    progWrap.append(barBg, abortBtn, logBox);
+    logBox.textContent = "就绪。点上方蓝色按钮即可自动扫描最新状态。";
 
-    panel.append(header, settingsBox, statusCard, jumpBtn, secExtract, secClean, progWrap);
+    // Collapsible Advanced / Offline Drawer (kept out of the way!)
+    const advDetails = document.createElement("details");
+    Object.assign(advDetails.style, { marginTop: "10px", borderTop: "1px solid #3c4043", paddingTop: "8px" });
+    const advSummary = document.createElement("summary");
+    advSummary.textContent = "高级 / 离线选项";
+    Object.assign(advSummary.style, { fontSize: "11.5px", color: "#9aa0a6", cursor: "pointer" });
+    const advBody = document.createElement("div");
+    advBody.style.marginTop = "8px";
+
+    const skipQuotaLabel = document.createElement("label");
+    Object.assign(skipQuotaLabel.style, { display: "flex", alignItems: "center", gap: "6px", marginBottom: "8px", fontSize: "11.5px", color: "#bdc1c6", cursor: "pointer" });
+    const skipQuotaChk = document.createElement("input");
+    skipQuotaChk.type = "checkbox";
+    skipQuotaLabel.append(skipQuotaChk, document.createTextNode("同时跳过「占空间」旧照（默认不勾：保留经 Pixel 洗白）"));
+
+    const cachedPlanBtn = mkBtn("读取群晖上次缓存的清理计划（不重扫）", "#3c4043");
+    cachedPlanBtn.style.fontSize = "12px";
+    const dlOnlyBtn = mkBtn("仅下载本地 .json 备份", "#3c4043");
+    dlOnlyBtn.style.fontSize = "12px";
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = ".json,application/json";
+    Object.assign(fileInput.style, { width: "100%", marginTop: "4px", color: "#bdc1c6", fontSize: "11.5px" });
+    advBody.append(skipQuotaLabel, cachedPlanBtn, dlOnlyBtn, fileInput);
+    advDetails.append(advSummary, advBody);
+
+    panel.append(header, settingsBox, statusCard, jumpBtn, scanSyncBtn, resultCard, cleanupArea, undoBtn, barBg, abortBtn, logBox, advDetails);
     root.append(toggleBtn, panel);
     document.body.appendChild(root);
 
     let busy = false;
     let abortFlag = false;
-    let matchedAccount = null; // { name, google_email, ... } from /api/v1/status
-    let loadedPlan = null;
     let apiOnline = false;
+    let matchedAccount = null;
+    let activePlan = null;
+    let albumCreatedForActivePlan = false;
+    let lastTrashedPlan = null;
 
     function setLog(msg, isErr = false) {
       logBox.style.color = isErr ? "#f28b82" : "#bdc1c6";
@@ -840,103 +722,132 @@
       setLog(msg, false);
     }
 
-    function updateButtonsState() {
-      const canApiAcc = !busy && apiOnline && Boolean(matchedAccount);
-      const hasPlan = !busy && Boolean(loadedPlan) && Number(loadedPlan?.summary?.total_to_trash || 0) > 0;
-      setBtnEnabled(extractSyncBtn, canApiAcc);
-      setBtnEnabled(applySkipBtn, canApiAcc && Boolean(matchedAccount?.latest_inventory_exported_at || importSummaryBox.style.display !== "none"));
-      setBtnEnabled(pullPlanBtn, canApiAcc);
-      setBtnEnabled(dlOnlyBtn, !busy);
-      for (const b of [albumBtn, trashBtn, restoreBtn]) setBtnEnabled(b, hasPlan);
+    async function loadSavedUndo(accountName) {
+      lastTrashedPlan = null;
+      undoBtn.style.display = "none";
+      if (!accountName) return;
+      try {
+        const raw = await gmGet(KEY_LAST_TRASHED_PREFIX + accountName, "");
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const info = validateCleanupPlan(parsed, getSignedInEmail());
+        if (info.total > 0) {
+          lastTrashedPlan = parsed;
+          undoBtn.textContent = `↩️ 撤销：还原上次移入回收站的 ${info.total} 项`;
+          undoBtn.style.display = "block";
+        }
+      } catch (_) {
+        // expired or mismatched
+      }
     }
 
-    function renderPlanPreview(planObj) {
+    function renderActivePlan(planObj, headerPrefix = "") {
       const info = validateCleanupPlan(planObj, getSignedInEmail());
-      loadedPlan = planObj;
+      albumCreatedForActivePlan = false;
       const r = info.byReason || {};
-      const lines = [
-        `✅ 清理计划已校验：${info.account} (${info.googleEmail})`,
-        `待移入 60 天回收站：${info.total} 项（体积 ${info.trashSize}，预计释放配额 ${info.reclaimSize}，人工复核池 ${info.manualReview} 项）`,
-        `Live替静态=${r.replace_static_with_live || 0} | 碎片MOV=${r.orphan_live_mov || 0} | 洗配额=${r.reclaim_quota_dup || 0} | 精确重复=${r.early_exact_dup || 0}`,
-      ];
-      const samples = (planObj.actions || []).slice(0, 8);
-      if (samples.length > 0) {
-        lines.push("--- 前几条抽查（保留 ← 替换旧项） ---");
+      const lines = [];
+      if (headerPrefix) lines.push(headerPrefix);
+      if (info.total <= 0) {
+        activePlan = null;
+        lines.push(`✨ 云端很干净：当前 0 项待清理重复/旧静态图（人工复核池 ${info.manualReview} 项）。`);
+        resultCard.style.display = "block";
+        resultCard.style.color = "#81c995";
+        resultCard.textContent = lines.join("\n");
+        cleanupArea.style.display = "none";
+        updateButtons();
+        return;
+      }
+      activePlan = planObj;
+      lines.push(
+        `🧹 发现 ${info.total} 项可安全清理（${info.trashSize}，释放配额 ${info.reclaimSize}）\n` +
+        `Live替静态 ${r.replace_static_with_live || 0} | 碎片MOV ${r.orphan_live_mov || 0} | 洗配额 ${r.reclaim_quota_dup || 0} | 精确重复 ${r.early_exact_dup || 0}`
+      );
+      const samples = (planObj.actions || []).slice(0, 6);
+      if (samples.length) {
+        lines.push("抽查（保留 ← 删旧）：");
         for (const a of samples) {
-          lines.push(`• [${a.reason}] 保留 ${a.keep?.fileName || "?"} ← 删 ${a.trash?.fileName || "?"}`);
+          lines.push(`• ${a.keep?.fileName || "?"} ← ${a.trash?.fileName || "?"}`);
         }
       }
-      planSummaryBox.style.color = info.total > 0 ? "#81c995" : "#bdc1c6";
-      planSummaryBox.textContent = lines.join("\n");
-      updateButtonsState();
+      resultCard.style.display = "block";
+      resultCard.style.color = "#fde293";
+      resultCard.textContent = lines.join("\n");
+      cleanupArea.style.display = "block";
+      openTrashLink.style.display = "none";
+      updateButtons();
     }
 
-    function renderImportSummary(imp, applied) {
-      importSummaryBox.style.display = "block";
-      importSummaryBox.style.color = applied ? "#81c995" : "#fde293";
-      importSummaryBox.textContent =
-        `${applied ? "✅ 已应用跳过标记" : "🔍 预检结果（尚未写入）"} [${imp.account}]:\n` +
-        `自动跳过：${imp.total_skipped} 项（省 ${fmtSize(imp.saved_bytes)}；动态 ${imp.skip_cloud_live} + 原片 ${imp.skip_cloud_exact}）\n` +
-        `保留待传：旧静态升Live ${imp.keep_to_replace_static} | 洗配额 ${imp.keep_to_reclaim_quota} | 新照 ${imp.keep_new}`;
+    function updateButtons() {
+      const canApi = !busy && apiOnline && Boolean(matchedAccount);
+      setBtnEnabled(scanSyncBtn, canApi);
+      setBtnEnabled(cachedPlanBtn, canApi);
+      setBtnEnabled(dlOnlyBtn, !busy);
+
+      const hasPlan = Boolean(activePlan) && Number(activePlan?.summary?.total_to_trash || 0) > 0;
+      if (hasPlan) {
+        const n = activePlan.summary.total_to_trash;
+        if (!albumCreatedForActivePlan) {
+          primaryCleanBtn.textContent = `② 生成复核相册（${n} 项，不删照片）`;
+          primaryCleanBtn.style.background = "#188038";
+          directTrashLink.style.display = "inline-block";
+        } else {
+          primaryCleanBtn.textContent = `③ 确认移入 60 天回收站（${n} 项，可还原）`;
+          primaryCleanBtn.style.background = "#d93025";
+          directTrashLink.style.display = "none";
+        }
+        setBtnEnabled(primaryCleanBtn, !busy);
+        directTrashLink.disabled = busy;
+      } else {
+        setBtnEnabled(primaryCleanBtn, false);
+      }
+      undoBtn.disabled = busy;
     }
 
     async function refreshStatus() {
       const email = getSignedInEmail();
       const prefix = getUserPrefix() || "/";
-      const onRoot = isMainLibraryRoot();
-      jumpBtn.style.display = onRoot ? "none" : "block";
+      jumpBtn.style.display = isMainLibraryRoot() ? "none" : "block";
       matchedAccount = null;
       apiOnline = false;
 
       if (!email) {
         statusCard.style.color = "#f28b82";
-        statusCard.textContent = `⚠️ 未检测到 Google Photos 登录态 (路径 ${prefix})，请刷新主图库页。`;
-        updateButtonsState();
+        statusCard.textContent = `⚠️ 未检测到 Google Photos 登录态 (${prefix})，请刷新页面。`;
+        updateButtons();
         return;
       }
 
       statusCard.style.color = "#bdc1c6";
-      statusCard.textContent = `当前标签页：${email} (${prefix})\n正在连接群晖 ${apiUrl} ...`;
+      statusCard.textContent = `当前账号：${email} (${prefix})\n正在连接群晖...`;
       try {
         const st = await apiCall(apiUrl, apiToken, "GET", "/api/v1/status?with_device=1", null, 15000);
         apiOnline = true;
         const acc = (st.accounts || []).find((a) => String(a.google_email || "").toLowerCase() === email.toLowerCase()) || null;
         matchedAccount = acc;
-
         if (!acc) {
-          const known = (st.accounts || []).map((a) => `${a.name}:${a.google_email}`).join(", ");
           statusCard.style.color = "#f28b82";
-          statusCard.textContent =
-            `⚠️ 多账号防串号拦截！\n当前标签页邮箱：${email} (${prefix})\n群晖 profiles.json 中未配置此邮箱（已配置：${known || "无"}）。`;
-          updateButtonsState();
+          statusCard.textContent = `⚠️ 当前邮箱 ${email} 未在群晖 profiles.json 中配置，已拦截防串号。`;
+          updateButtons();
           return;
         }
-
         const dev = st.device || {};
-        const pool = st.pool || {};
         const ab = st.active_batch;
-        const devText =
+        const devLine =
           dev.state === "ready"
-            ? `Pixel XL 剩 ${dev.free_mb}MB | ${dev.battery_level}% (${Number(dev.battery_temp_c || 0).toFixed(1)}°C)`
-            : `Pixel 状态: ${dev.state || "未知"}`;
-        const poolText = ab
-          ? `运行中 [${ab.account}] ${ab.status} (${ab.item_count}项 / ${fmtSize(ab.total_bytes)})`
-          : `空闲（目标池 ${fmtSize(pool.target_bytes)}）`;
+            ? `Pixel XL：剩 ${dev.free_mb}MB | ${dev.battery_level}% (${Number(dev.battery_temp_c || 0).toFixed(1)}°C)`
+            : `Pixel XL：${dev.state || "未知"}`;
+        const poolLine = ab ? `池子 [${ab.account}]：${ab.item_count}项 / ${fmtSize(ab.total_bytes)}` : "池子空闲";
         statusCard.style.color = "#e8eaed";
         statusCard.textContent =
-          `✅ 自动匹配账号：${acc.name} ↔ ${email} (${prefix})\n` +
-          `待传：${acc.pending_count} 项 (${fmtSize(acc.pending_bytes)}) | 已备份：${acc.backed_up_count} (${fmtSize(acc.backed_up_bytes)})\n` +
-          `已跳过：${acc.skipped_cloud_count} (${fmtSize(acc.skipped_cloud_bytes)}) | 最近清单：${acc.latest_inventory_exported_at ? acc.latest_inventory_exported_at.slice(0, 16).replace("T", " ") + "Z" : "无"}\n` +
-          `池子：${poolText}\n设备：${devText}`;
-        setLog(`已连接群晖 API，锁定当前账号 [${acc.name}]。`);
+          `✅ ${acc.name} ↔ ${email} (${prefix})\n` +
+          `待传 ${fmtSize(acc.pending_bytes)} (${acc.pending_count}) | 已备 ${fmtSize(acc.backed_up_bytes)} | 已跳过 ${fmtSize(acc.skipped_cloud_bytes)}\n` +
+          `${poolLine} | ${devLine}`;
+        await loadSavedUndo(acc.name);
       } catch (err) {
         statusCard.style.color = "#fde293";
-        statusCard.textContent =
-          `当前标签页：${email} (${prefix} ${onRoot ? "首页 ✅" : "非首页 ⚠️"})\n` +
-          `⚠️ 未连通群晖 API (${apiUrl})：${err?.message || err}\n可点右上角 ⚙️ 检查地址/Token，或使用下方离线导出/文件选择。`;
-        setLog(`群晖 API 未连通：${err?.message || err}`, true);
+        statusCard.textContent = `当前账号：${email} (${prefix})\n⚠️ 无法连接群晖：${err?.message || err}\n请点右上角 ⚙️ 检查地址与 Token。`;
       }
-      updateButtonsState();
+      updateButtons();
     }
 
     async function runGuarded(fn) {
@@ -944,7 +855,7 @@
       busy = true;
       abortFlag = false;
       abortBtn.style.display = "block";
-      updateButtonsState();
+      updateButtons();
       try {
         await fn();
       } catch (err) {
@@ -952,8 +863,33 @@
       } finally {
         busy = false;
         abortBtn.style.display = "none";
-        updateButtonsState();
+        updateButtons();
       }
+    }
+
+    async function executeTrashFlow(planObj) {
+      const ok = await runCleanup(planObj, "trash", setProgress, () => abortFlag);
+      if (!ok) return;
+      const n = planObj.summary?.total_to_trash || 0;
+      const accName = planObj.account || matchedAccount?.name || "";
+      if (accName) {
+        await gmSet(KEY_LAST_TRASHED_PREFIX + accName, JSON.stringify(planObj));
+        await loadSavedUndo(accName);
+      }
+      // Clear active plan immediately so user never accidentally sees stale count or re-runs on same batch!
+      activePlan = null;
+      albumCreatedForActivePlan = false;
+      resultCard.style.display = "block";
+      resultCard.style.color = "#81c995";
+      resultCard.textContent =
+        `✅ 已将这 ${n} 项移入 Google Photos 60 天回收站！\n` +
+        `• 想确认效果：点下方「打开回收站查看」\n` +
+        `• 想刷新最新待清理数：再点上方蓝色「① 一键扫描同步」即可（会重扫实时图库）。`;
+      cleanupArea.style.display = "block";
+      primaryCleanBtn.style.display = "none";
+      directTrashLink.style.display = "none";
+      openTrashLink.style.display = "inline-block";
+      updateButtons();
     }
 
     toggleBtn.addEventListener("click", () => {
@@ -977,118 +913,116 @@
       await gmSet(KEY_API_URL, apiUrl);
       await gmSet(KEY_API_TOKEN, apiToken);
       settingsBox.style.display = "none";
-      setLog("已保存群晖 API 配置（全部 Google 账号共用）。");
+      setLog("已保存设置（所有 Google 账号共用）。");
       await refreshStatus();
     });
     abortBtn.addEventListener("click", () => {
       abortFlag = true;
-      setLog("正在安全中止当前任务...");
+      setLog("正在停止...");
     });
 
-    // ① Extract -> Upload directly to Synology -> Dry-run import preview
-    extractSyncBtn.addEventListener("click", () => {
+    // MAIN BUTTON 1: Scan live -> upload -> auto-apply skip -> compute fresh cleanup plan!
+    scanSyncBtn.addEventListener("click", () => {
       if (!matchedAccount) return;
       runGuarded(async () => {
+        primaryCleanBtn.style.display = "block";
         const payload = await extractCloudInventory(matchedAccount.name, setProgress, () => abortFlag);
-        setProgress(92, `提取完成（${payload.total} 条），正在直传群晖并计算跳过预检...`);
+        setProgress(90, `扫描完成 (${payload.total} 条)，正在同步群晖并更新跳过与清理清单...`);
         const skipQ = skipQuotaChk.checked ? "1" : "0";
         const resp = await apiCall(
           apiUrl,
           apiToken,
           "POST",
-          `/api/v1/inventory?apply=0&skip_quota_consuming=${skipQ}`,
+          `/api/v1/inventory?apply=1&with_plan=1&skip_quota_consuming=${skipQ}`,
           payload,
           600000
         );
-        renderImportSummary(resp.import_result, false);
-        setProgress(100, `✅ 清单已直传群晖 (${resp.saved_file}) 并完成预检！可点「应用跳过标记」或「拉取清理计划」。`);
+        const imp = resp.import_result || {};
+        const impLine =
+          `✅ 跳过已更新：自动跳过 ${imp.total_skipped || 0} 项（省 ${fmtSize(imp.saved_bytes)}）` +
+          ` | 留待升Live ${imp.keep_to_replace_static || 0} | 洗配额 ${imp.keep_to_reclaim_quota || 0}`;
+        if (resp.plan) {
+          renderActivePlan(resp.plan, impLine);
+        } else {
+          resultCard.style.display = "block";
+          resultCard.style.color = "#81c995";
+          resultCard.textContent = impLine;
+        }
+        setProgress(100, "✅ 扫描、跳过同步与最新清理检查全部完成！");
         await refreshStatus();
       });
     });
 
-    // Apply skip markers on Synology SQLite
-    applySkipBtn.addEventListener("click", () => {
+    // MAIN BUTTON 2: Step A (Album) -> Step B (Trash)
+    primaryCleanBtn.addEventListener("click", () => {
+      if (!activePlan) return;
+      runGuarded(async () => {
+        if (!albumCreatedForActivePlan) {
+          const ok = await runCleanup(activePlan, "album", setProgress, () => abortFlag);
+          if (ok) {
+            albumCreatedForActivePlan = true;
+            updateButtons();
+          }
+        } else {
+          await executeTrashFlow(activePlan);
+        }
+      });
+    });
+
+    directTrashLink.addEventListener("click", () => {
+      if (!activePlan) return;
+      runGuarded(() => executeTrashFlow(activePlan));
+    });
+
+    undoBtn.addEventListener("click", () => {
+      if (!lastTrashedPlan) return;
+      runGuarded(async () => {
+        const ok = await runCleanup(lastTrashedPlan, "restore", setProgress, () => abortFlag);
+        if (ok && matchedAccount?.name) {
+          await gmSet(KEY_LAST_TRASHED_PREFIX + matchedAccount.name, "");
+          lastTrashedPlan = null;
+          undoBtn.style.display = "none";
+          setLog("✅ 已从回收站全量还原！可点「① 一键扫描同步」刷新状态。");
+        }
+      });
+    });
+
+    // Advanced drawer actions
+    cachedPlanBtn.addEventListener("click", () => {
       if (!matchedAccount) return;
       runGuarded(async () => {
-        const email = getSignedInEmail();
-        setProgress(40, `正在群晖写入 [${matchedAccount.name}] 跳过标记...`);
-        const resp = await apiCall(apiUrl, apiToken, "POST", "/api/v1/import-apply", {
+        primaryCleanBtn.style.display = "block";
+        setProgress(35, "正在读取群晖上次缓存清单的清理计划...");
+        const resp = await apiCall(apiUrl, apiToken, "POST", "/api/v1/plan-cleanup", {
           account: matchedAccount.name,
-          google_email: email,
-          skip_quota_consuming: Boolean(skipQuotaChk.checked),
+          google_email: getSignedInEmail(),
         });
-        renderImportSummary(resp.import_result, true);
-        setProgress(100, `✅ 已生效！[${matchedAccount.name}] 共跳过 ${resp.import_result.total_skipped} 项，省下 ${fmtSize(resp.import_result.saved_bytes)}。`);
-        await refreshStatus();
+        renderActivePlan(resp.plan, "ℹ️ 基于群晖上次缓存清单（若刚删过照片，请点蓝色按钮重新扫描）：");
+        setProgress(100, `已加载缓存清理计划（${resp.summary?.total_to_trash || 0} 项）。`);
       });
     });
 
-    // Optional offline local download
     dlOnlyBtn.addEventListener("click", () => {
       runGuarded(async () => {
         const email = getSignedInEmail();
-        let accName = matchedAccount?.name || "";
-        if (!accName) {
-          let saved = "";
-          try {
-            const m = JSON.parse(await gmGet(KEY_EMAIL_MAP, "{}"));
-            saved = m[email.toLowerCase()] || "";
-          } catch (_) {
-            saved = "";
-          }
-          accName = (window.prompt(`当前邮箱：${email}\n请输入本地账号名（如 alice 或 bob）：`, saved) || "").trim();
-          if (!accName) throw new Error("已取消导出。");
-        }
+        const accName =
+          matchedAccount?.name || (window.prompt(`当前邮箱：${email}\n请输入本地账号名（如 alice 或 bob）：`, "") || "").trim();
+        if (!accName) throw new Error("已取消。");
         const payload = await extractCloudInventory(accName, setProgress, () => abortFlag);
         const fname = downloadJson(payload);
-        setProgress(100, `✅ 本地备份已下载：${fname}（${payload.total} 条）。`);
+        setProgress(100, `✅ 已下载本地备份：${fname}`);
       });
     });
 
-    // ② Pull cleanup plan directly from Synology
-    pullPlanBtn.addEventListener("click", () => {
-      if (!matchedAccount) return;
-      runGuarded(async () => {
-        const email = getSignedInEmail();
-        setProgress(35, `正在让群晖生成 [${matchedAccount.name}] 清理计划...`);
-        const resp = await apiCall(apiUrl, apiToken, "POST", "/api/v1/plan-cleanup", {
-          account: matchedAccount.name,
-          google_email: email,
-        });
-        renderPlanPreview(resp.plan);
-        setProgress(100, `✅ 已拉取 [${matchedAccount.name}] 清理计划（共 ${resp.summary?.total_to_trash || 0} 项）。`);
-      });
-    });
-
-    // Offline file picker fallback
     fileInput.addEventListener("change", async () => {
-      loadedPlan = null;
-      updateButtonsState();
       const file = fileInput.files?.[0];
       if (!file) return;
       try {
-        const parsed = JSON.parse(await file.text());
-        renderPlanPreview(parsed);
-        setLog(`已从本地加载清理计划：${file.name}`);
+        primaryCleanBtn.style.display = "block";
+        renderActivePlan(JSON.parse(await file.text()), `已载入本地计划：${file.name}`);
       } catch (err) {
-        planSummaryBox.style.color = "#f28b82";
-        planSummaryBox.textContent = `❌ 计划校验失败：${err?.message || err}`;
-        setLog(`本地计划加载失败：${err?.message || err}`, true);
+        setLog(`❌ 本地计划无效：${err?.message || err}`, true);
       }
-    });
-
-    // ③ Execute cleanup (album -> trash -> restore)
-    albumBtn.addEventListener("click", () => {
-      if (!loadedPlan) return;
-      runGuarded(() => runCleanup(loadedPlan, "album", setProgress, () => abortFlag));
-    });
-    trashBtn.addEventListener("click", () => {
-      if (!loadedPlan) return;
-      runGuarded(() => runCleanup(loadedPlan, "trash", setProgress, () => abortFlag));
-    });
-    restoreBtn.addEventListener("click", () => {
-      if (!loadedPlan) return;
-      runGuarded(() => runCleanup(loadedPlan, "restore", setProgress, () => abortFlag));
     });
   }
 
