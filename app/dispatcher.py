@@ -28,7 +28,7 @@ SYNC_META_IGNORE = {".DS_Store"}
 FREEUP_AUTH_WINDOW_SEC = 300.0  # Bounded window after confirmed freed_ok to accept local deletions
 FREEUP_SETTLE_TIMEOUT_SEC = max(
     15.0,
-    min(FREEUP_AUTH_WINDOW_SEC, float(os.getenv("FREEUP_SETTLE_TIMEOUT_SEC", "60"))),
+    min(FREEUP_AUTH_WINDOW_SEC, float(os.getenv("FREEUP_SETTLE_TIMEOUT_SEC", "150"))),
 )
 
 
