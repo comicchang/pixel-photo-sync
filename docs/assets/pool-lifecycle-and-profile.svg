@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-labelledby="pool-title pool-desc">
+  <title id="pool-title">5 GB Sliding-Window Pool Lifecycle and Synthetic Safety Profile</title>
+  <desc id="pool-desc">Five-stage sliding-window backup pool state machine and synthetic lab baseline illustrating thermal hysteresis and storage headroom safety envelopes.</desc>
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090e1a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="areaBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>
+    <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 700; fill: #f8fafc; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .stepNum { font-size: 11px; font-weight: 700; fill: #38bdf8; }
+      .stepTitle { font-size: 14px; font-weight: 700; fill: #f1f5f9; }
+      .stepBody { font-size: 11.5px; fill: #cbd5e1; }
+      .cardTitle { font-size: 15px; font-weight: 700; fill: #f1f5f9; }
+      .label { font-size: 12px; fill: #cbd5e1; }
+      .val { font-size: 12px; font-weight: 700; fill: #f8fafc; }
+      .muted { font-size: 11px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="560" rx="16" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="1198" height="558" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="42" class="sans title">5 GB Dynamic Sliding Pool &amp; Thermal/Storage Safety Envelope</text>
+  <text x="36" y="64" class="sans sub">Continuous in-place refill keeps Pixel 1 busy without draining to zero or risking 16GB/32GB storage exhaustion</text>
+  <rect x="928" y="22" width="236" height="28" rx="14" fill="#3b2608" stroke="#f59e0b" stroke-width="1"/>
+  <text x="1046" y="40" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#fde68a">SYNTHETIC ILLUSTRATIVE PROFILE</text>
+
+  <!-- 5-Stage Lifecycle Row -->
+  <g transform="translate(36, 90)">
+    <!-- Stage 1 -->
+    <rect x="0" y="0" width="204" height="122" rx="12" fill="#131d33" stroke="#334155" stroke-width="1.2"/>
+    <text x="14" y="24" class="mono stepNum">STAGE 01 · SCAN</text>
+    <text x="14" y="46" class="sans stepTitle">Newest-First Pick</text>
+    <text x="14" y="68" class="sans stepBody">• ORDER BY mtime DESC</text>
+    <text x="14" y="86" class="sans stepBody">• Skip skipped_cloud</text>
+    <text x="14" y="104" class="sans stepBody">• SQL space budget guard</text>
+
+    <line x1="204" y1="61" x2="226" y2="61" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <!-- Stage 2 -->
+    <rect x="232" y="0" width="204" height="122" rx="12" fill="#131d33" stroke="#2563eb" stroke-width="1.2"/>
+    <text x="246" y="24" class="mono stepNum">STAGE 02 · MUX</text>
+    <text x="246" y="46" class="sans stepTitle">Atomic Two-Phase</text>
+    <text x="246" y="68" class="sans stepBody">• MotionPhoto2 lossless</text>
+    <text x="246" y="86" class="sans stepBody">• Write hidden .*.tmp</text>
+    <text x="246" y="104" class="sans stepBody">• DB commit → os.replace</text>
+
+    <line x1="436" y1="61" x2="458" y2="61" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <!-- Stage 3 -->
+    <rect x="464" y="0" width="204" height="122" rx="12" fill="#131d33" stroke="#0284c7" stroke-width="1.2"/>
+    <text x="478" y="24" class="mono stepNum">STAGE 03 · PUSH</text>
+    <text x="478" y="46" class="sans stepTitle">Multi-User Deliver</text>
+    <text x="478" y="68" class="sans stepBody">• User 0: adb + touch</text>
+    <text x="478" y="86" class="sans stepBody">• User 10: MediaStoreIO</text>
+    <text x="478" y="104" class="sans stepBody">• SHA-256 + OLED off</text>
+
+    <line x1="668" y1="61" x2="690" y2="61" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <!-- Stage 4 -->
+    <rect x="696" y="0" width="204" height="122" rx="12" fill="#131d33" stroke="#10b981" stroke-width="1.2"/>
+    <text x="710" y="24" class="mono stepNum" fill="#34d399">STAGE 04 · FREE-UP</text>
+    <text x="710" y="46" class="sans stepTitle">Adaptive Settle</text>
+    <text x="710" y="68" class="sans stepBody">• Native Free-Up / Camera</text>
+    <text x="710" y="86" class="sans stepBody">• 45s quiet window exit</text>
+    <text x="710" y="104" class="sans stepBody">• 600s hard cap + guard</text>
+
+    <line x1="900" y1="61" x2="922" y2="61" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <!-- Stage 5 -->
+    <rect x="928" y="0" width="200" height="122" rx="12" fill="#131d33" stroke="#a855f7" stroke-width="1.2"/>
+    <text x="942" y="24" class="mono stepNum" fill="#c084fc">STAGE 05 · REFILL</text>
+    <text x="942" y="46" class="sans stepTitle">Sliding Top-Up</text>
+    <text x="942" y="68" class="sans stepBody">• Drop ≥ 1 GB → top up</text>
+    <text x="942" y="86" class="sans stepBody">• Hold pool near 5.0 GB</text>
+    <text x="942" y="104" class="sans stepBody">• 12h sticky turn switch</text>
+  </g>
+
+  <!-- BOTTOM LEFT CARD: Design Parameters & Pool Comparison -->
+  <g transform="translate(36, 240)">
+    <rect width="548" height="264" rx="14" fill="#111a2e" stroke="#1e293b" stroke-width="1.5"/>
+    <text x="22" y="34" class="sans cardTitle">Configured Guardrail Envelopes (Default Parameters)</text>
+    <text x="22" y="54" class="sans muted">Tunable via .env without rebuilding the container image</text>
+
+    <!-- Metric Row 1 -->
+    <text x="22" y="88" class="sans label">Sliding Pool Target (BATCH_MAX_BYTES)</text>
+    <text x="526" y="88" text-anchor="end" class="mono val" fill="#38bdf8">5.00 GB / 3,000 files</text>
+    <rect x="22" y="96" width="504" height="12" rx="6" fill="#1e293b"/>
+    <rect x="22" y="96" width="380" height="12" rx="6" fill="url(#barCyan)"/>
+
+    <!-- Metric Row 2 -->
+    <text x="22" y="136" class="sans label">In-Place Refill Trigger (POOL_REFILL_MIN_BYTES)</text>
+    <text x="526" y="136" text-anchor="end" class="mono val" fill="#34d399">≥ 1.00 GB freed</text>
+    <rect x="22" y="144" width="504" height="12" rx="6" fill="#1e293b"/>
+    <rect x="22" y="144" width="120" height="12" rx="6" fill="url(#barGreen)"/>
+
+    <!-- Metric Row 3 -->
+    <text x="22" y="184" class="sans label">Device Free Space Floor (MIN_DEVICE_FREE_MB)</text>
+    <text x="526" y="184" text-anchor="end" class="mono val" fill="#fbbf24">4,096 MB reserved</text>
+    <rect x="22" y="192" width="504" height="12" rx="6" fill="#1e293b"/>
+    <rect x="22" y="192" width="310" height="12" rx="6" fill="#f59e0b"/>
+
+    <!-- Metric Row 4 -->
+    <text x="22" y="232" class="sans label">Thermal Hysteresis (OLED Physically Off)</text>
+    <text x="526" y="232" text-anchor="end" class="mono val" fill="#c084fc">Pause 42.0°C · Resume 36.0°C</text>
+    <rect x="22" y="240" width="504" height="12" rx="6" fill="#1e293b"/>
+    <rect x="22" y="240" width="352" height="12" rx="6" fill="#a855f7"/>
+  </g>
+
+  <!-- BOTTOM RIGHT CARD: Synthetic Pool Occupancy & Thermal Chart -->
+  <g transform="translate(616, 240)">
+    <rect width="548" height="264" rx="14" fill="#111a2e" stroke="#1e293b" stroke-width="1.5"/>
+    <text x="22" y="34" class="sans cardTitle">Sliding Pool Occupancy vs. Thermal Ceiling (Synthetic)</text>
+    <text x="22" y="54" class="sans muted">Illustrative 6-hour simulation: refills top up after each 20-min free-up</text>
+
+    <!-- Plot Grid -->
+    <g transform="translate(52, 74)">
+      <line x1="0" y1="0" x2="466" y2="0" stroke="#1e293b" stroke-dasharray="4 4"/>
+      <line x1="0" y1="44" x2="466" y2="44" stroke="#1e293b" stroke-dasharray="4 4"/>
+      <line x1="0" y1="88" x2="466" y2="88" stroke="#1e293b" stroke-dasharray="4 4"/>
+      <line x1="0" y1="132" x2="466" y2="132" stroke="#334155"/>
+
+      <!-- Y-axis labels -->
+      <text x="-8" y="4" text-anchor="end" class="mono muted">5 GB</text>
+      <text x="-8" y="48" text-anchor="end" class="mono muted">3.5</text>
+      <text x="-8" y="92" text-anchor="end" class="mono muted">2.0</text>
+      <text x="-8" y="136" text-anchor="end" class="mono muted">0 GB</text>
+
+      <!-- Thermal Pause Threshold Line (42°C mapped cleanly above sawtooth peaks) -->
+      <line x1="0" y1="14" x2="466" y2="14" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="6 4"/>
+      <text x="462" y="9" text-anchor="end" class="mono" font-size="10" fill="#fca5a5">42°C Pause Threshold</text>
+
+      <!-- Pool Occupancy Area + Polyline (sawtooth staying cleanly below threshold line) -->
+      <polygon points="0,26 58,56 62,28 128,64 132,28 200,58 204,30 278,66 282,28 356,60 360,30 434,56 466,38 466,132 0,132" fill="url(#areaBlue)"/>
+      <polyline points="0,26 58,56 62,28 128,64 132,28 200,58 204,30 278,66 282,28 356,60 360,30 434,56 466,38" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>
+
+      <!-- Synthetic Battery Temperature Curve (OLED off, stable ~33-36°C) -->
+      <polyline points="0,78 60,72 130,66 200,70 280,62 360,68 434,64 466,66" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linejoin="round"/>
+
+      <!-- X-axis labels -->
+      <text x="0" y="150" class="mono muted">0h</text>
+      <text x="116" y="150" class="mono muted">1.5h</text>
+      <text x="233" y="150" class="mono muted">3h</text>
+      <text x="350" y="150" class="mono muted">4.5h</text>
+      <text x="448" y="150" class="mono muted">6h</text>
+
+      <!-- Legend -->
+      <rect x="0" y="162" width="12" height="4" rx="2" fill="#38bdf8"/>
+      <text x="18" y="167" class="sans muted">On-Device Pool Occupancy (GB)</text>
+      <rect x="218" y="162" width="12" height="4" rx="2" fill="#34d399"/>
+      <text x="236" y="167" class="sans muted">OLED-Off Battery Temp (~33–36°C)</text>
+    </g>
+  </g>
+
+  <!-- Footer -->
+  <text x="36" y="536" class="mono muted">Note: Curves above represent a synthetic illustrative lab profile derived from configured defaults, not real production telemetry.</text>
+</svg>

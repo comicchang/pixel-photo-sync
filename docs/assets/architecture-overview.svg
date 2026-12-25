@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Pixel Photo Sync — End-to-End Rootless Architecture</title>
+  <desc id="arch-desc">Single-container NAS pipeline bridging read-only Synology Photos libraries to an unrooted multi-user Pixel 1 via USB-ADB, MediaStoreIO, and a LAN Userscript API.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090e1a"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="cardBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#172554" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="cardTeal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#134e4a" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="cardPurple" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b0764" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="cardSlate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 22px; font-weight: 700; fill: #f8fafc; letter-spacing: -0.3px; }
+      .subtitle { font-size: 13px; fill: #94a3b8; }
+      .h2 { font-size: 15px; font-weight: 700; fill: #f1f5f9; }
+      .h3 { font-size: 13px; font-weight: 600; fill: #e2e8f0; }
+      .body { font-size: 12px; fill: #cbd5e1; }
+      .muted { font-size: 11px; fill: #94a3b8; }
+      .pillText { font-size: 11px; font-weight: 600; fill: #e0f2fe; }
+      .tagGreen { font-size: 11px; font-weight: 600; fill: #d1fae5; }
+      .tagAmber { font-size: 11px; font-weight: 600; fill: #fef3c7; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="660" rx="16" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="658" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="44" class="sans title">Pixel Photo Sync — End-to-End Rootless Architecture</text>
+  <text x="36" y="66" class="sans subtitle">Read-Only NAS Source · Lossless MotionPhoto2 Muxer · 5 GB Sliding Pool · Multi-User Pixel 1 (USB-ADB) · Guided Cloud Cleanup</text>
+  <rect x="975" y="24" width="190" height="28" rx="14" fill="#0f2942" stroke="#0284c7" stroke-width="1"/>
+  <text x="1070" y="42" text-anchor="middle" class="mono pillText">ZERO ROOT · NON-PRIVILEGED</text>
+
+  <!-- COLUMN 1: NAS Read-Only Sources -->
+  <g transform="translate(36, 94)">
+    <rect width="268" height="310" rx="14" fill="url(#cardSlate)" stroke="#334155" stroke-width="1.5"/>
+    <rect x="16" y="16" width="116" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+    <text x="74" y="31" text-anchor="middle" class="mono tagGreen">READ-ONLY :ro</text>
+    <text x="16" y="62" class="sans h2">NAS Photo Libraries</text>
+    <text x="16" y="80" class="sans muted">Synology Photos / Local Mounts</text>
+
+    <rect x="16" y="96" width="236" height="66" rx="10" fill="#0b1222" stroke="#1e293b" stroke-width="1"/>
+    <text x="28" y="116" class="mono h3" fill="#38bdf8">/sources/alice:ro</text>
+    <text x="28" y="134" class="sans body">HEIC / JPG + paired .MOV</text>
+    <text x="28" y="151" class="sans muted">Primary library (User 0 target)</text>
+
+    <rect x="16" y="174" width="236" height="66" rx="10" fill="#0b1222" stroke="#1e293b" stroke-width="1"/>
+    <text x="28" y="194" class="mono h3" fill="#34d399">/sources/bob:ro</text>
+    <text x="28" y="212" class="sans body">HEIC / JPG + paired .MOV</text>
+    <text x="28" y="229" class="sans muted">Secondary library (User 10 target)</text>
+
+    <rect x="16" y="252" width="236" height="44" rx="8" fill="#172033" stroke="#334155" stroke-width="1"/>
+    <text x="28" y="270" class="sans muted">Skips @eaDir · #recycle · temp files</text>
+    <text x="28" y="286" class="sans muted">120s mtime stability + ContentIdentifier</text>
+  </g>
+
+  <!-- COLUMN 2: Single Docker Container -->
+  <g transform="translate(348, 94)">
+    <rect width="424" height="310" rx="14" fill="url(#cardBlue)" stroke="#2563eb" stroke-width="1.5"/>
+    <rect x="16" y="16" width="176" height="22" rx="11" fill="#1e3a8a" stroke="#60a5fa" stroke-width="1"/>
+    <text x="104" y="31" text-anchor="middle" class="mono pillText">SINGLE DOCKER CONTAINER</text>
+    <text x="204" y="31" class="mono muted">device_cgroup_rules c 189:*</text>
+    <text x="16" y="62" class="sans h2">pixel-photo-sync Dispatcher</text>
+    <text x="16" y="80" class="sans muted">Newest-first (mtime DESC) · Single Active Pool Guarantee</text>
+
+    <!-- Sub-boxes inside container -->
+    <rect x="16" y="96" width="190" height="88" rx="10" fill="#0b1222" stroke="#1d4ed8" stroke-width="1"/>
+    <text x="28" y="116" class="sans h3">MotionPhoto2 Muxer</text>
+    <text x="28" y="135" class="sans body">Lossless HEIC/JPG + MOV</text>
+    <text x="28" y="152" class="sans body">Google XMP + Full EXIF</text>
+    <text x="28" y="169" class="sans muted">Preserves GPS &amp; ns mtime</text>
+
+    <rect x="218" y="96" width="190" height="88" rx="10" fill="#0b1222" stroke="#1d4ed8" stroke-width="1"/>
+    <text x="230" y="116" class="sans h3">SQLite WAL + CAS</text>
+    <text x="230" y="135" class="sans body">1 Active Batch Unique Index</text>
+    <text x="230" y="152" class="sans body">Two-Phase Atomic Publish</text>
+    <text x="230" y="169" class="sans muted">SHA-256 End-to-End Verify</text>
+
+    <rect x="16" y="198" width="392" height="96" rx="10" fill="#0b1222" stroke="#0284c7" stroke-width="1"/>
+    <text x="28" y="218" class="sans h3">5 GB Dynamic Sliding Pool &amp; Safety Guards</text>
+    <text x="28" y="238" class="sans body">• Refills in-place when free drop ≥ 1 GB (avoids storage spikes)</text>
+    <text x="28" y="256" class="sans body">• 12h sticky turn · Battery thermal hysteresis (42°C / 36°C)</text>
+    <text x="28" y="274" class="sans body">• Wipe-guard blocks unexpected deletions outside free-up</text>
+  </g>
+
+  <!-- COLUMN 3: Stock Pixel 1 -->
+  <g transform="translate(816, 94)">
+    <rect width="348" height="310" rx="14" fill="url(#cardTeal)" stroke="#10b981" stroke-width="1.5"/>
+    <rect x="16" y="16" width="204" height="22" rx="11" fill="#064e3b" stroke="#34d399" stroke-width="1"/>
+    <text x="118" y="31" text-anchor="middle" class="mono tagGreen">STOCK PIXEL 1 (ANDROID 10)</text>
+    <text x="16" y="62" class="sans h2">Direct USB-ADB Target</text>
+    <text x="16" y="80" class="sans muted">Locked Bootloader · Unrooted · OLED Physically Off</text>
+
+    <rect x="16" y="96" width="316" height="62" rx="10" fill="#0b1222" stroke="#059669" stroke-width="1"/>
+    <text x="28" y="116" class="sans h3" fill="#38bdf8">User 0 (Primary Profile)</text>
+    <text x="28" y="134" class="mono body">/sdcard/DCIM/PixelSync_alice</text>
+    <text x="28" y="150" class="sans muted">adb push → touch -d → sha256sum → MediaScanner</text>
+
+    <rect x="16" y="168" width="316" height="66" rx="10" fill="#0b1222" stroke="#059669" stroke-width="1"/>
+    <text x="28" y="188" class="sans h3" fill="#34d399">User 10 (Secondary Profile)</text>
+    <text x="28" y="206" class="mono body">MediaStoreIO DEX (3.7 KB) via app_process</text>
+    <text x="28" y="222" class="sans muted">is_pending=1 → date_modified &amp; datetaken → sha256 verify</text>
+
+    <rect x="16" y="244" width="316" height="52" rx="10" fill="#0f2922" stroke="#10b981" stroke-width="1"/>
+    <text x="28" y="264" class="sans h3">Native Free-Up + 45s Quiet Settle</text>
+    <text x="28" y="282" class="sans muted">Google Photos confirms cloud backup before local removal</text>
+  </g>
+
+  <!-- BOTTOM ROW: LAN API + Browser Userscript + Google Photos Cloud -->
+  <g transform="translate(36, 444)">
+    <rect width="340" height="162" rx="14" fill="url(#cardPurple)" stroke="#9333ea" stroke-width="1.5"/>
+    <rect x="16" y="16" width="150" height="22" rx="11" fill="#581c87" stroke="#c084fc" stroke-width="1"/>
+    <text x="91" y="31" text-anchor="middle" class="mono pillText">BROWSER USERSCRIPT v2</text>
+    <text x="16" y="62" class="sans h2">2-Step Cloud Sync &amp; Cleanup</text>
+    <text x="16" y="84" class="sans body">① One-click scan (lcxiM + EWgK9e)</text>
+    <text x="16" y="102" class="sans body">   Auto-detects /u/N/ &amp; signed-in email</text>
+    <text x="16" y="122" class="sans body">② Review Album → 60-Day Trash</text>
+    <text x="16" y="142" class="sans muted">Zero server cookies · One-click Undo Restore</text>
+  </g>
+
+  <g transform="translate(420, 444)">
+    <rect width="352" height="162" rx="14" fill="url(#cardSlate)" stroke="#475569" stroke-width="1.5"/>
+    <rect x="16" y="16" width="156" height="22" rx="11" fill="#1e293b" stroke="#94a3b8" stroke-width="1"/>
+    <text x="94" y="31" text-anchor="middle" class="mono pillText">LAN HTTP API (:8765)</text>
+    <text x="16" y="62" class="sans h2">Strict Account Binding &amp; Auth</text>
+    <text x="16" y="84" class="sans body">• RFC1918 / loopback allowlist (API_LAN_ONLY)</text>
+    <text x="16" y="102" class="sans body">• Shared Bearer Token (stored in .secrets.env)</text>
+    <text x="16" y="120" class="sans body">• Double-checks account ↔ google_email parity</text>
+    <text x="16" y="142" class="sans muted">Marks verified cloud copies skipped_cloud (reversible)</text>
+  </g>
+
+  <g transform="translate(816, 444)">
+    <rect width="348" height="162" rx="14" fill="url(#cardSlate)" stroke="#38bdf8" stroke-width="1.5"/>
+    <rect x="16" y="16" width="160" height="22" rx="11" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1"/>
+    <text x="96" y="31" text-anchor="middle" class="mono pillText">GOOGLE PHOTOS CLOUD</text>
+    <text x="16" y="62" class="sans h2">Original Quality Cloud Vault</text>
+    <text x="16" y="84" class="sans body">• Playable Motion Photos with original audio</text>
+    <text x="16" y="102" class="sans body">• Replaces legacy static Live Photo uploads</text>
+    <text x="16" y="120" class="sans body">• Reclaims quota from old duplicate copies</text>
+    <text x="16" y="142" class="sans muted">Burst frames, favorites &amp; partner items protected</text>
+  </g>
+
+  <!-- ARROWS -->
+  <!-- NAS -> Container -->
+  <line x1="304" y1="248" x2="344" y2="248" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrowCyan)"/>
+  <!-- Container -> Pixel 1 -->
+  <line x1="772" y1="248" x2="812" y2="248" stroke="#34d399" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
+  <text x="792" y="236" text-anchor="middle" class="mono muted">USB</text>
+  <!-- Pixel 1 -> Cloud -->
+  <line x1="990" y1="404" x2="990" y2="440" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrowCyan)"/>
+  <text x="1038" y="427" class="mono muted">Wi-Fi Backup</text>
+  <!-- Userscript <-> LAN API -->
+  <line x1="376" y1="525" x2="416" y2="525" stroke="#c084fc" stroke-width="2.5" marker-end="url(#arrowPurple)" marker-start="url(#arrowPurple)"/>
+  <!-- LAN API <-> Container -->
+  <line x1="596" y1="444" x2="596" y2="408" stroke="#c084fc" stroke-width="2.5" marker-end="url(#arrowPurple)" marker-start="url(#arrowPurple)"/>
+  <text x="652" y="429" class="mono muted">SQLite Sync</text>
+
+  <!-- Footer -->
+  <text x="36" y="638" class="mono muted">Architecture overview · Sanitized example accounts (alice / bob) and synthetic configuration — zero production hosts or credentials.</text>
+</svg>

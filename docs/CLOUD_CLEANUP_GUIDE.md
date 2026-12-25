@@ -1,6 +1,6 @@
 # 云端旧照跳过与分批清理指南
 
-本方案使用浏览器油猴脚本 [`tools/pixel-photo-sync.user.js`](../tools/pixel-photo-sync.user.js) 与群晖容器内置局域网 API（`http://192.0.2.10:8765`）直接通讯，**无需拷贝 JSON 文件，也无需在服务器保存任何 Google 账号 Cookie**。
+本方案使用浏览器油猴脚本 [`tools/pixel-photo-sync.user.js`](../tools/pixel-photo-sync.user.js) 与群晖容器内置局域网 API（例如 `http://192.0.2.10:8765`）直接通讯，**无需拷贝 JSON 文件，也无需在服务器保存任何 Google 账号 Cookie**。
 
 所有清理操作均采用两阶段设计：**先创建待删复核相册目视确认，再移入 60 天回收站**（60 天内支持随时一键还原，脚本不包含永久清空回收站接口）。同步期间可随时按需分批执行，不必等全量同步全部跑完。
 
@@ -11,9 +11,9 @@
 1. 在浏览器安装 **Tampermonkey**、**Violentmonkey** 或 **Greasemonkey 4+**。
 2. 在已登录 GitHub 的浏览器中直接打开 **`https://github.com/comicchang/pixel-photo-sync/raw/main/tools/pixel-photo-sync.user.js`**，油猴扩展会自动弹出安装/更新页，点击「安装」即可（内置 `@updateURL` / `@downloadURL`，后续直接在插件里检查更新）。
 3. 打开任意一个 Google Photos 主图库页面（`https://photos.google.com/` 或 `/u/1/`、`/u/2/`），点击右下角 **`📷 Pixel Sync`** → 右上角 **`⚙️`**，填写：
-   - **群晖 API 地址**：`http://192.0.2.10:8765`
+   - **群晖 API 地址**：填写你的 NAS 内网地址（例如 `http://192.0.2.10:8765`）
    - **共享 API Token**：填写群晖 `.secrets.env` 中的 `API_TOKEN`（如服务端留空免 Token，此处也留空）
-4. 点击 **「保存设置（所有 Google 账号共用）」**。插件首次访问 `192.0.2.10` 弹出 `@connect` 确认时，选择「始终允许」。
+4. 点击 **「保存设置（所有 Google 账号共用）」**。插件首次访问该内网地址弹出 `@connect` 确认时，选择「始终允许」。
 
 ---
 

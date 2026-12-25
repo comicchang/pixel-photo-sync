@@ -17,7 +17,7 @@
 | 手动触发一次原生释放空间联调 | `docker exec pixel-photo-sync pixel-sync freeup-now --account alice [--force]` |
 | 非破坏性抽样验证封装与元数据保留 | `docker exec pixel-photo-sync pixel-sync test-mux --account alice --limit 3` |
 | 撤销云端跳过标记（`skipped_cloud → pending`） | `docker exec pixel-photo-sync pixel-sync unskip-cloud [--account alice]` |
-| 运行全部 49 项回归测试 | `docker exec pixel-photo-sync python3 -m unittest discover -s /app/tests -q` |
+| 运行全部回归测试 | `docker exec pixel-photo-sync python3 -m unittest discover -s /app/tests -q` |
 | 检查局域网 API 健康状态 | `curl -s http://192.0.2.10:8765/api/v1/health` |
 | 检查宿主机直通 USB 与容器 ADB | `lsusb \| grep -i google` / `docker exec pixel-photo-sync adb devices -l` |
 
@@ -51,7 +51,7 @@
 | `异常清空拦截` (`wipe_guard`) | 在授权释放窗口外检测到文件消失（手动删文件或删尾超长） | 核对手机与云端状态；确认无误后执行 `pixel-sync abandon-batch --batch-id <ID>` |
 | `批次滞留提醒` (`stuck`) | 空闲态多次尝试清理仍有文件未清 | 查看 `data/logs/ui_dump_<account>.xml` 定位卡点，核对 `相机` 备份开关与网络连接 |
 | `电池温度达到 42.0°C` | 触发滞回温控，已停止 Photos 并物理熄屏降温 | 降至 `≤ 36.0°C` 后自动恢复，建议改善散热或降低充电功率 |
-| 油猴脚本连不上 `:8765` | 非内网环境、插件未放行 `@connect` 或 Token 不一致 | 检查 `curl -s http://192.0.2.10:8765/api/v1/health`，并在油猴面板 `⚙️` 核对地址与 `.secrets.env` 中的 `API_TOKEN` |
+| 油猴脚本连不上 `:8765` | 非内网环境、插件未放行 `@connect` 或 Token 不一致 | 检查 `curl -s http://<YOUR_NAS_IP>:8765/api/v1/health`，并在油猴面板 `⚙️` 核对地址与 `.secrets.env` 中的 `API_TOKEN` |
 | Pixel 1 显示 `not_found` | USB 线缆松动、透传端口变动或容器内 `adb` 卡死 | 检查群晖 `lsusb \| grep -i google` 与 [USB 透传指南](USB_PASSTHROUGH.md)，必要时执行 `docker exec pixel-photo-sync adb kill-server` |
 
 ---
