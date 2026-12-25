@@ -25,11 +25,9 @@ logging.basicConfig(
 log = logging.getLogger("dispatcher")
 
 SYNC_META_IGNORE = {".DS_Store"}
-FREEUP_AUTH_WINDOW_SEC = 300.0  # Bounded window after confirmed freed_ok to accept local deletions
-FREEUP_SETTLE_TIMEOUT_SEC = max(
-    15.0,
-    min(FREEUP_AUTH_WINDOW_SEC, float(os.getenv("FREEUP_SETTLE_TIMEOUT_SEC", "150"))),
-)
+FREEUP_AUTH_WINDOW_SEC = 300.0  # Bounded restart-recovery window after last confirmed freeup activity
+FREEUP_SETTLE_TIMEOUT_SEC = max(15.0, float(os.getenv("FREEUP_SETTLE_TIMEOUT_SEC", "600")))
+FREEUP_SETTLE_QUIET_SEC = max(10.0, float(os.getenv("FREEUP_SETTLE_QUIET_SEC", "45")))
 
 
 def _staging_media_files_strict(staging_dir: Path) -> set[str] | None:
@@ -1313,13 +1311,18 @@ class Dispatcher:
         if freeup_confirmed:
             self.db.update_batch(batch_id, freeup_executed_at=post_now)
             settle_timeout = FREEUP_SETTLE_TIMEOUT_SEC
+            quiet_timeout = min(FREEUP_SETTLE_QUIET_SEC, settle_timeout)
             poll_step = 3.0
-            settle_deadline = time.monotonic() + settle_timeout
+            settle_start = time.monotonic()
+            settle_deadline = settle_start + settle_timeout
+            last_activity = settle_start
 
             while self.running:
-                sleep_sec = min(poll_step, max(0.0, settle_deadline - time.monotonic()))
+                now_mono = time.monotonic()
+                effective_deadline = min(settle_deadline, last_activity + quiet_timeout)
+                sleep_sec = min(poll_step, max(0.0, effective_deadline - now_mono))
                 if sleep_sec > 0:
-                    end_s = time.monotonic() + sleep_sec
+                    end_s = now_mono + sleep_sec
                     while self.running and time.monotonic() < end_s:
                         time.sleep(min(1.0, max(0.0, end_s - time.monotonic())))
                 if not self.running:
@@ -1328,7 +1331,7 @@ class Dispatcher:
                 cur_check = self._get_remaining_output_names(serial, acc)
                 if cur_check is None:
                     post_list_unavailable = True
-                    if time.monotonic() >= settle_deadline:
+                    if time.monotonic() >= min(settle_deadline, last_activity + quiet_timeout):
                         break
                     continue
                 post_list_unavailable = False
@@ -1339,11 +1342,14 @@ class Dispatcher:
                     if acc.transport == "adb":
                         _remove_staging_files(acc.staging_dir, cleared_step)
                     total_cleared_now += len(cleared_step)
+                    last_activity = time.monotonic()
+                    self.db.update_batch(batch_id, freeup_executed_at=time.time())
                     log.info("[%s] Post-freeup settle: %d file(s) cleared by Google Photos!", acc.name, len(cleared_step))
 
                 if not self.db.get_batch_items(batch_id, statuses=("on_device",)):
                     break
-                if time.monotonic() >= settle_deadline:
+                now_after = time.monotonic()
+                if now_after >= settle_deadline or (now_after - last_activity) >= quiet_timeout:
                     break
 
             if not self.running:
