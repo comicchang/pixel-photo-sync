@@ -1,9 +1,14 @@
+# 本机运行态配置与密钥（请由 *.example 复制生成）
+.env
 .secrets.env
-.syncthing-gui-creds
-syncthing-config/
+profiles.json
+
+# 运行态数据与临时产物
 data/
 staging/
 work/
+
+# Python / 系统杂项
 __pycache__/
 *.pyc
 .DS_Store

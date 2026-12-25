@@ -1,92 +1,44 @@
 # pixel-photo-sync
 
-> **免 Root、原厂锁 Bootloader 初代 Google Pixel（Pixel 1）双账号无损 Live Photo 自动备份流水线（群晖单容器纯 USB-ADB + 一体化油猴助手版）**
+把群晖 Synology Photos 里的 iPhone Live Photo、小米动态照片及普通照片/视频，经 USB 直连推送到一台**未 Root、原厂锁 Bootloader 的初代 Pixel（Pixel 1）**，实现双账号自动无损备份至 Google Photos 无限原画质空间。
 
-全部服务收敛为群晖本机（`192.0.2.10:/volume1/docker/pixel-photo-sync`）的**单个 Docker 容器 `pixel-photo-sync`**：**零 Syncthing、零手机端额外 App、零 NFS 跨机传输、零外部 ADB 桥接**。直接只读挂载群晖 Synology Photos 双账号照片目录，通过直通给群晖 VM 的 Pixel 1 USB 口，将 iPhone Live Photo（`HEIC/JPG + MOV`）、安卓原生 Motion Photo（如小米 `MVIMG_*.jpg` + UltraHDR GainMap）及普通照片/视频按**从新向老（`mtime DESC`）**顺序无损封装，并以 **5 GB 动态蓄水池 + 单账号粘滞轮次**持续推送至 Pixel 1 主/副两个 Profile 实现合法的 **Google Photos 无限原画质备份**；内置仅限内网的轻量 HTTP API（`:8765`）与一体化油猴脚本 [`tools/pixel-photo-sync.user.js`](tools/pixel-photo-sync.user.js)，在浏览器内一键完成**提取全库 → 自动跳过已备份 → 生成分批清理计划 → 待删复核相册 → 60 天回收站**（零文件拷来拷去）。
-
----
-
-## 核心特性与安全红线
-
-| 维度 | 实现与保证 |
-|---|---|
-| **群晖单机单容器** | 仅需 1 个容器 `pixel-photo-sync` 运行于 `192.0.2.10:/volume1/docker/pixel-photo-sync`；直接挂载本机 `/volume1/homes/*/Photos:ro`，零 NFS、零 Syncthing；可选内嵌仅限内网的轻量 HTTP API（`:8765`）对接油猴脚本。 |
-| **Pixel 1 免 Root / 锁 BL / 物理熄屏** | USB 端口透传给群晖 VM，容器内通过 `/dev/bus/usb` 直连本机 ADB（密钥持久化于 `./data/adb-home/.android/adbkey`）；通过 `scrcpy` 同款 `SurfaceControl.setDisplayPowerMode(0)` 物理关闭 OLED 面板且不锁屏（待机/同步机身约 19–29°C）；清理权 100% 交给 Google Photos 原生「释放此设备的空间」及 `备份已完成` 门禁下的原生 `相机 → 从设备中删除`，**严禁 `rm` 或点「移至回收站」**。 |
-| **双账号纯 USB-ADB + 全链路元数据保留** | 主 Profile（`alice`, User 0）直推 `/sdcard/DCIM/PixelSync_alice` + `touch -d @mtime` + `sha256sum`；副 Profile（`bob`, User 10）通过自研 3.7 KB 零依赖 DEX 助手 `MediaStoreIO` 绕过 Android 10 `content write` 的 `SecurityException`，免 Root 写入 `DCIM/PixelSync_bob` + `date_modified`/`datetaken` 保留 + `MediaScanner` 宽高方向补全 + `MediaStoreIO sha256` 校验。 |
-| **Live Photo 真无损封装** | 固定 `PetrVys/MotionPhoto2@ff46699` 封装标准 `XMP-GCamera:MotionPhoto=1` + 关键帧时间戳迁移，原样保留 EXIF `DateTimeOriginal` / 时区 / GPS / 相机型号 / 音频轨与纳秒级 `atime`/`mtime`；**全视频段 + 移动后全文件 SHA-256 校验**。 |
-| **5 GB 动态蓄水池 + 粘滞账号轮次** | 从新向老（`mtime DESC`）打包；池子目标 **`5 GB / 3000 文件`** + 手机剩余空间底线 `4 GB`；定时（默认 20 min）或空闲触发原生清理，**一旦腾出 `≥ 1 GB` 立即原地补齐到 `5 GB`**，无需等池子清空到 0；默认单账号连续运行 **`12 小时`**（`ACCOUNT_TURN_HOURS=12`，设 `0` 则单账号 100% 同步完再切）后自动排空切换，告别频繁跨用户 ping-pong；电池滞回温控 `42°C → 36°C`。 |
-| **一键油猴闭环 + 多账号防串号** | 安装 [`tools/pixel-photo-sync.user.js`](tools/pixel-photo-sync.user.js) 后，自动识别当前 Google Photos 标签页邮箱（支持 `/u/0/`、`/u/1/`、`/u/2/`）并匹配群晖 `profiles.json`，所有 Google 账号共用单个 `API_TOKEN`（或内网免 Token）；浏览器内一键完成「提取→跳过已备份→分批清理」，**49/49 回归单测全部通过**。 |
-| **凭据与隐私零泄露** | PIN 经 `adb shell -T` stdin 传入、子进程剥离 `pin_env`；日志 Filter+Formatter（含 traceback）、DB note 与告警全链路脱敏 PIN 与 `API_TOKEN`；PIN 连续失败 2 次自动熔断暂停账号。 |
+全部服务端逻辑收敛在群晖本机的单个 Docker 容器 `pixel-photo-sync` 中，手机端不需要安装任何额外同步 App；配套提供一体化浏览器油猴脚本 [`tools/pixel-photo-sync.user.js`](tools/pixel-photo-sync.user.js)，在 Google Photos 网页端一键完成「提取全库清单 → 跳过云端已有完好原片 → 分批清理旧静态副本与重复项」。
 
 ---
 
-## 单节点拓扑（群晖 `192.0.2.10`）
+## 工作方式
 
 ```mermaid
-flowchart TD
-    subgraph BROWSER["浏览器 · https://photos.google.com (/ 或 /u/N/)"]
-        US["pixel-photo-sync.user.js (v2)\n自动识别邮箱 ↔ 本地账号\n提取全库 → 应用跳过 → 分批清理(相册/回收站/还原)"]
+flowchart LR
+    subgraph NAS["群晖本机 · pixel-photo-sync 单容器"]
+        SRC["Synology Photos 目录<br/>(:ro 只读挂载)"]
+        CORE["调度器 + MotionPhoto2<br/>SQLite WAL · LAN API :8765"]
+        STG["staging/ 临时封包"]
     end
 
-    subgraph DSM["群晖本机 (192.0.2.10) · /volume1/docker/pixel-photo-sync (单容器)"]
-        S1["/volume1/homes/alice/Photos (:ro 本机直读)"]
-        S2["/volume1/homes/bob/Photos (:ro 本机直读)"]
-        APP["pixel-photo-sync\n(Python + ExifTool + MotionPhoto2 + SQLite WAL + 本机 USB-ADB + LAN API :8765)"]
-        ST["staging/{alice,bob}/\n(本机临时封包中转)"]
+    subgraph PHONE["Pixel 1 (USB 直通 · 原厂未 Root · 物理熄屏)"]
+        U0["User 0 (主账号)<br/>DCIM/PixelSync_alice"]
+        U10["User 10 (副账号)<br/>DCIM/PixelSync_bob"]
     end
 
-    subgraph PIXEL["Pixel 1 (USB 端口透传至群晖 VM · 原厂锁 BL / 未 Root · OLED 物理熄屏)"]
-        U0["主 Profile (User 0 · alice)\nDCIM/PixelSync_alice\nUSB-ADB 直推 + mtime + sha256sum"]
-        U10["副 Profile (User 10 · bob)\nDCIM/PixelSync_bob\nMediaStoreIO + datetaken/mtime + sha256"]
+    subgraph WEB["Chrome · photos.google.com (/ 或 /u/N/)"]
+        US["pixel-photo-sync.user.js<br/>自动识别邮箱 ↔ 本地账号"]
     end
 
-    US <-->|"GM.xmlHttpRequest (LAN :8765 + 共享 Token)"| APP
-    S1 --> APP
-    S2 --> APP
-    APP --> ST
-    ST -->|"直通 /dev/bus/usb adb push"| U0
-    ST -->|"直通 /dev/bus/usb MediaStoreIO"| U10
-    APP <-->|"直通 USB-ADB：切 Profile / PIN 解锁 / 物理熄屏 / 温控 / 原生释放空间"| PIXEL
+    SRC --> CORE --> STG
+    STG -->|"USB-ADB + SHA-256"| U0
+    STG -->|"MediaStoreIO + SHA-256"| U10
+    CORE <-->|"切用户 / 解锁 / 物理熄屏 / 原生清理"| PHONE
+    US <-->|"GM.xmlHttpRequest (LAN :8765)"| CORE
 ```
 
----
+### 主要能力
 
-## 文档导航
-
-| 文档 | 内容说明 |
-|---|---|
-| **[首次接入与验收手册 (docs/SETUP_GUIDE.md)](docs/SETUP_GUIDE.md)** | 填写 PIN / `google_email` / `API_TOKEN`、群晖 VM 透传 Pixel 1 USB 口、`TEST_LIMIT=5` 双账号纯 ADB 验收、放开 5 GB 动态池子全量同步。 |
-| **[云端跳过与分批清理指南 (docs/CLOUD_CLEANUP_GUIDE.md)](docs/CLOUD_CLEANUP_GUIDE.md)** | 安装一体化油猴脚本 `pixel-photo-sync.user.js`、配置内网 API 与共享 Token、在浏览器内按多账号一键完成「提取 → 自动跳过已备份 → 分批清理旧静态图/重复项（复核相册 → 60 天回收站 / 一键还原）」。 |
-| **[日常运维与排错手册 (docs/OPERATIONS_AND_TROUBLESHOOTING.md)](docs/OPERATIONS_AND_TROUBLESHOOTING.md)** | `pixel-sync` 全量 CLI 速查、5 GB 池子与 `ACCOUNT_TURN_HOURS` 参数调优、告警处置、常见故障排错与单节点灾备 SOP。 |
-| **[架构设计与安全模型 (docs/ARCHITECTURE_AND_SECURITY.md)](docs/ARCHITECTURE_AND_SECURITY.md)** | 单容器只读与隔离边界、5 GB 滑窗池与粘滞轮次状态机、Android 10 `MediaStoreIO` 与全链路元数据保留、LAN HTTP API 安全模型与 49 项回归测试清单。 |
-| **[USB 端口透传说明 (deploy/PVE-VMID-USB-PASSTHROUGH.md)](deploy/PVE-VMID-USB-PASSTHROUGH.md)** | 将物理 USB 口热透传给群晖 VM <VMID> 的具体步骤与热插拔验证命令。 |
-
----
-
-## 快速上手（在群晖 `192.0.2.10`）
-
-```bash
-ssh alice@192.0.2.10
-cd /volume1/docker/pixel-photo-sync
-
-# 1. 首次部署配置本地凭据（模板见 .env.example / .secrets.env.example / profiles.example.json）
-cp -n .env.example .env
-cp -n .secrets.env.example .secrets.env && chmod 600 .secrets.env
-cp -n profiles.example.json profiles.json
-# 编辑 .secrets.env 填入 PIN_ALICE / PIN_BOB / API_TOKEN，编辑 profiles.json 填入两账号 google_email
-
-# 2. 构建并启动（默认 TEST_LIMIT=5 试跑保护，验收后改为 TEST_LIMIT=0 开启 5 GB 动态池子）
-docker compose up -d --build
-
-# 3. 跑全量回归单测（49/49）
-docker exec pixel-photo-sync python3 -m unittest discover -s /app/tests -v
-
-# 4. 查看双账号进度、5 GB 池子状态与 Pixel 1 电量温度空间
-docker exec pixel-photo-sync pixel-sync status
-
-# 5. 非破坏性抽样验证 MotionPhoto2 封装与 SHA-256 完整性
-docker exec pixel-photo-sync pixel-sync test-mux --account alice --limit 3
-```
+- **原片只读与元数据完整保留**：群晖源目录以 `:ro` 只读挂载；普通照片/视频按字节原样拷贝 + SHA-256 校验，iPhone Live Photo 通过固定版本 `MotionPhoto2@ff46699` 无损封装为标准 Google Motion Photo（保留原始 EXIF 拍摄时间、时区、GPS、设备型号、音频轨与纳秒级 `atime`/`mtime`），推送到 Pixel 1 后同步还原文件系统时间戳与 Android MediaStore `date_modified`/`datetaken`/分辨率方向。
+- **5 GB 动态蓄水池 + 单账号粘滞轮次**：按拍摄时间从新向老（`mtime DESC`）推片；手机在机池子默认维持 **5 GB**（同时保留 ≥ 4 GB 手机剩余空间）。每 20 分钟或上传空闲时自动调用 Google Photos 原生清理，只要腾出 ≥ 1 GB 空间就立即原地补齐到 5 GB；默认单账号连续运行 **12 小时**（可设为 `0` 表示单账号全部传完再切）后自动排空并切换另一账号，减少跨用户切换开销。
+- **双用户免 Root 投递与物理熄屏**：主用户（User 0）直推 `/sdcard/DCIM/`；副用户（User 10）通过内置的 3.7 KB DEX 助手 `MediaStoreIO` 经 Android 10 原生 MediaStore ContentProvider 写入并校验 SHA-256。运行期采用 `scrcpy` 同款 `SurfaceControl.setDisplayPowerMode(0)` 物理关闭 OLED 面板且保持解锁，降低屏幕发热并维持电池温控保护（`42°C → 36°C` 滞回）。
+- **云端原生清理闭环**：优先触发 Google Photos 原生「释放此设备的空间」；当系统跳过近 30 天内新入机照片时，在确认账号菜单显示「备份已完成」的前提下，回退调用原生 `合集 → 相机 → 从设备中删除`（仅对已上云文件生效，不触碰回收站）。
+- **油猴一键免拷文件**：[`tools/pixel-photo-sync.user.js`](tools/pixel-photo-sync.user.js) 自动读取当前标签页登录邮箱与 `/u/N/` 前缀，匹配群晖 `profiles.json` 账号并直连 `:8765` 局域网 API，省去手工拷贝 JSON 文件。
 
 ---
 
@@ -94,26 +46,81 @@ docker exec pixel-photo-sync pixel-sync test-mux --account alice --limit 3
 
 ```text
 pixel-photo-sync/
-├── app/                         # 核心服务端源码（config/db/scanner/muxer_wrap/adb_ctrl/dispatcher/cloud_sync/api_server/notifier/cli）
-│   └── assets/mediastore_io.jar # Android 10 多用户 MediaStore 写入/SHA-256 + scrcpy 物理熄屏 DEX 助手
+├── README.md
+├── Dockerfile                          # 单容器镜像（Python 3.12 + ExifTool + MotionPhoto2 + adb）
+├── docker-compose.yml                  # 群晖本机单容器编排（host 网络 + USB 设备直通）
+├── .env.example                        # 同步节奏、5 GB 池子与 LAN API 配置模板
+├── .secrets.env.example                # 锁屏 PIN 与共享 API_TOKEN 模板（实盘文件不入 Git）
+├── profiles.example.json               # 多账号目录与 Google 邮箱映射模板（实盘文件不入 Git）
+├── app/
+│   ├── config.py                       # 环境变量与 profiles.json 加载校验
+│   ├── db.py                           # SQLite WAL 状态机与单活跃池子互斥索引
+│   ├── scanner.py                      # 源目录增量扫描、Live Photo 配对与小米动态图识别
+│   ├── muxer_wrap.py                   # MotionPhoto2 封装、SHA-256 与纳秒时间戳保留
+│   ├── adb_ctrl.py                     # USB-ADB、多用户切换/解锁、MediaStoreIO、物理熄屏与原生清理
+│   ├── dispatcher.py                   # 5 GB 滑窗蓄水池调度、粘滞轮次与温控守护
+│   ├── cloud_sync.py                   # 云端清单匹配跳过与四类安全清理计划生成
+│   ├── api_server.py                   # 局域网 HTTP API (:8765)，对接浏览器油猴脚本
+│   ├── notifier.py                     # Telegram Forum Topic 告警通知
+│   ├── cli.py                          # `pixel-sync` 命令行入口
+│   └── assets/mediastore_io.jar        # Android 10 副用户 MediaStore 读写与物理熄屏 DEX 助手
 ├── tools/
-│   ├── pixel-photo-sync.user.js # 一体化 Greasemonkey / Tampermonkey / Violentmonkey 油猴脚本 (v2)
-│   ├── export_cloud_inventory.js# 独立 Console 只读导出脚本（兜底）
-│   ├── apply_cloud_cleanup.js   # 独立 Console 安全清理脚本（兜底）
-│   └── mediastore_io/           # MediaStoreIO.java 源码
-├── tests/test_cloud_sync.py     # 49 项端到端与红队回归单测
-├── deploy/                      # 群晖 VM USB 端口透传说明
-├── docs/                        # 接入指南、云端清理、运维排错与安全架构文档
-├── Dockerfile                   # 唯一主服务镜像（固定 MotionPhoto2@ff46699 + PyExifTool 0.5.6 + adb）
-└── docker-compose.yml           # 群晖本机单容器编排
+│   ├── pixel-photo-sync.user.js        # 一体化油猴脚本（Tampermonkey / Violentmonkey / Greasemonkey）
+│   ├── console/                        # 独立 DevTools Console 脚本（离线兜底）
+│   │   ├── export_cloud_inventory.js
+│   │   └── apply_cloud_cleanup.js
+│   └── mediastore_io/
+│       └── MediaStoreIO.java           # mediastore_io.jar 源码
+├── tests/
+│   └── test_cloud_sync.py              # 49 项自动化回归单测
+└── docs/
+    ├── SETUP_GUIDE.md                  # 首次部署、USB 授权与试跑验收
+    ├── CLOUD_CLEANUP_GUIDE.md          # 油猴脚本安装、自动跳过旧照与分批清理指南
+    ├── OPERATIONS_AND_TROUBLESHOOTING.md # CLI 速查、参数调优与排错手册
+    ├── ARCHITECTURE_AND_SECURITY.md    # 架构细节、状态机与安全模型
+    └── USB_PASSTHROUGH.md              # PVE 群晖虚拟机物理 USB 端口透传指南
 ```
 
 ---
 
-## 参考开源项目
+## 快速开始
 
-- [rikardstorm/PixelVault](https://github.com/rikardstorm/PixelVault) — Pixel 1 免 Root USB-ADB 批次推片、温控与原生释放空间实战参考
-- [PetrVys/MotionPhoto2](https://github.com/PetrVys/MotionPhoto2) — iPhone Live Photo 无损封装标准 Google Motion Photo 核心引擎（固定 commit `ff46699`）
-- [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) — 免 Root `SurfaceControl.setDisplayPowerMode(0)` 物理关闭 OLED 屏幕思路参考
-- [xob0t/Google-Photos-Toolkit](https://github.com/xob0t/Google-Photos-Toolkit) — 浏览器端 Google Photos 元数据过滤与回收站批量管理参考
-- [nbarari/gphotos-storage-recovery](https://github.com/nbarari/gphotos-storage-recovery) — 占配额云端旧图经 Pixel 1 洗白回收配额思路参考
+以下在群晖宿主机（如 `/volume1/docker/pixel-photo-sync`）执行：
+
+```bash
+# 1. 复制配置模板并填写实盘参数
+cp -n .env.example .env
+cp -n .secrets.env.example .secrets.env && chmod 600 .secrets.env
+cp -n profiles.example.json profiles.json
+# 编辑 .secrets.env 填入 PIN_ALICE / PIN_BOB / API_TOKEN
+# 编辑 profiles.json 填入各账号的 google_email 与 profile_label
+
+# 2. 构建并启动（默认 TEST_LIMIT=5 试跑保护）
+docker compose up -d --build
+
+# 3. 运行测试与查看状态
+docker exec pixel-photo-sync python3 -m unittest discover -s /app/tests -q
+docker exec pixel-photo-sync pixel-sync status
+```
+
+首次接入完整步骤见 [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md)；油猴脚本安装与云端跳过/清理见 [docs/CLOUD_CLEANUP_GUIDE.md](docs/CLOUD_CLEANUP_GUIDE.md)。
+
+---
+
+## 文档导航
+
+- [首次接入与验收手册](docs/SETUP_GUIDE.md) — 填写凭据、透传 USB、双账号小批量验收及切入 5 GB 全量同步
+- [云端跳过与分批清理指南](docs/CLOUD_CLEANUP_GUIDE.md) — 安装油猴脚本、多账号自动识别、跳过已备份原片与分批清理旧静态图/重复项
+- [日常运维与排错手册](docs/OPERATIONS_AND_TROUBLESHOOTING.md) — CLI 速查、参数调优、告警说明与常见故障处理
+- [架构设计与安全模型](docs/ARCHITECTURE_AND_SECURITY.md) — 隔离边界、5 GB 滑窗池状态机、MediaStoreIO 原理与 LAN API 鉴权
+- [PVE 群晖虚拟机 USB 透传指南](docs/USB_PASSTHROUGH.md) — 物理 USB 口热透传与设备核验
+
+---
+
+## 参考项目
+
+- [rikardstorm/PixelVault](https://github.com/rikardstorm/PixelVault) — Pixel 1 免 Root USB-ADB 推片与原生释放空间思路
+- [PetrVys/MotionPhoto2](https://github.com/PetrVys/MotionPhoto2) — iPhone Live Photo 无损封装核心引擎（固定 commit `ff46699`）
+- [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) — 免 Root `SurfaceControl.setDisplayPowerMode(0)` 物理关闭 OLED 屏幕实现参考
+- [xob0t/Google-Photos-Toolkit](https://github.com/xob0t/Google-Photos-Toolkit) — 浏览器端 Google Photos 元数据检索与回收站批量管理参考
+- [nbarari/gphotos-storage-recovery](https://github.com/nbarari/gphotos-storage-recovery) — 占配额云端旧照洗白回收空间思路
