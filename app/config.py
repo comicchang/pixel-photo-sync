@@ -69,6 +69,11 @@ class Config:
     tg_relay_url: str
     tg_thread_id: int
     tg_enabled: bool
+    api_enabled: bool = False
+    api_host: str = "0.0.0.0"
+    api_port: int = 8765
+    api_token: str = ""
+    api_lan_only: bool = True
 
     def get_account(self, name: str) -> AccountProfile:
         for acc in self.accounts:
@@ -217,4 +222,9 @@ class Config:
             tg_relay_url=os.getenv("TG_RELAY_URL", "http://192.0.2.20:8877/v1/send").strip(),
             tg_thread_id=thread_id,
             tg_enabled=_env_bool("TG_ENABLED", True),
+            api_enabled=_env_bool("API_ENABLED", False),
+            api_host=os.getenv("API_HOST", "0.0.0.0").strip() or "0.0.0.0",
+            api_port=int(os.getenv("API_PORT", "8765")),
+            api_token=os.getenv("API_TOKEN", "").strip(),
+            api_lan_only=_env_bool("API_LAN_ONLY", True),
         )

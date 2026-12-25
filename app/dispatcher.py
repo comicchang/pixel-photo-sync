@@ -10,6 +10,7 @@ from pathlib import Path
 import exiftool
 
 from app.adb_ctrl import AdbController, DeviceInfo, sha256_file
+from app.api_server import start_api_server_background
 from app.config import AccountProfile, Config
 from app.db import BatchNotActiveError, ProgressDB
 from app.muxer_wrap import stage_item
@@ -85,6 +86,8 @@ def _scrub_pin_text(text: str, cfg: Config) -> str:
         pin = acc.get_pin() or ""
         if len(pin) >= 4 and pin in out:
             out = out.replace(pin, "[REDACTED_PIN]")
+    if cfg.api_token and len(cfg.api_token) >= 8 and cfg.api_token in out:
+        out = out.replace(cfg.api_token, "[REDACTED_TOKEN]")
     return out
 
 
@@ -1404,6 +1407,7 @@ class Dispatcher:
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
         self._recover_interrupted_preparing_batch()
+        api_handle = start_api_server_background(self.cfg)
         acc_desc = ", ".join(
             f"{a.name}(uid={a.android_user_id}/{a.profile_kind}/{a.transport})" for a in self.cfg.enabled_accounts()
         )
@@ -1443,6 +1447,13 @@ class Dispatcher:
                     break
                 time.sleep(1)
 
+        if api_handle is not None:
+            api_srv, _ = api_handle
+            try:
+                api_srv.shutdown()
+                api_srv.server_close()
+            except Exception:
+                pass
         self.db.close()
         log.info("Dispatcher exited cleanly.")
 

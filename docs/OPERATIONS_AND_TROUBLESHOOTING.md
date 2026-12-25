@@ -6,86 +6,78 @@
 
 | 场景 | 命令 |
 |---|---|
-| 查看双账号进度 / Pixel 1 电量温度空间 | `docker exec pixel-photo-sync pixel-sync status` |
+| 查看双账号进度 / 5 GB 池子与轮次 / Pixel 1 电量温度空间 | `docker exec pixel-photo-sync pixel-sync status` |
 | 探测 Pixel 1 多用户 / Work Profile 与 MediaStore 权限 | `docker exec pixel-photo-sync pixel-sync inspect-profiles` |
 | 立即触发增量扫描 / 全库强制重扫 EXIF | `docker exec pixel-photo-sync pixel-sync scan [--account alice] [--force]` |
-| 实时查看调度日志 | `docker logs -f --tail 100 pixel-photo-sync` |
+| 实时查看调度与 API 日志 | `docker logs -f --tail 100 pixel-photo-sync` |
 | 查看失败/缺失项 | `docker exec pixel-photo-sync pixel-sync failed [--account alice] [--limit 50]` |
 | 重试非活跃批次的失败项 | `docker exec pixel-photo-sync pixel-sync retry-failed [--account alice]` |
 | 暂停 / 恢复单账号或全局调度 | `docker exec pixel-photo-sync pixel-sync pause [--account bob]` / `resume [--account bob]` |
 | 安全中止卡死/异常批次并将未备份项归还 `pending` | `docker exec pixel-photo-sync pixel-sync abandon-batch --batch-id <BATCH_ID> [--reason ...]` |
 | 单独触发某账号原生释放空间联调 | `docker exec pixel-photo-sync pixel-sync freeup-now --account alice [--force]` |
-| 重置某账号试跑完成标记 | `docker exec pixel-photo-sync pixel-sync reset-test --account alice` |
-| 非破坏性抽样验证封装与 SHA-256 | `docker exec pixel-photo-sync pixel-sync test-mux --account alice --limit 3` |
-| 导入云端清单（预览 / 应用跳过 / 撤销跳过） | `docker exec pixel-photo-sync pixel-sync import-cloud --account alice --file /data/cloud_inventory_alice.json [--apply]` / `unskip-cloud` |
-| 生成云端旧静态替换 + 去重清理计划 | `docker exec pixel-photo-sync pixel-sync plan-cleanup --account alice --file /data/cloud_inventory_alice.json` |
-| 运行全部 42 项回归单测 | `docker exec pixel-photo-sync python3 -m unittest discover -s /app/tests -v` |
+| 非破坏性抽样验证封装与 EXIF/mtime 保留 | `docker exec pixel-photo-sync pixel-sync test-mux --account alice --limit 3` |
+| 撤销云端跳过标记（回退 `skipped_cloud → pending`） | `docker exec pixel-photo-sync pixel-sync unskip-cloud [--account alice]` |
+| 运行全部 49 项回归单测 | `docker exec pixel-photo-sync python3 -m unittest discover -s /app/tests -v` |
+| 核查局域网 API 健康状态 | `curl -s http://192.0.2.10:8765/api/v1/health` |
 | 核查群晖本机直通 USB 与 ADB 状态 | `lsusb \| grep -i google` / `docker exec pixel-photo-sync adb devices -l` |
 
 ---
 
-## 2. Telegram Topic 7 告警含义与处置速查
+## 2. 5 GB 动态蓄水池与轮次调优（`.env`）
 
-如 `.env` 中启用 `TG_ENABLED=true`，告警经 `TG_RELAY_URL` 发送至 **Forum Topic `7`**（不需要可设 `TG_ENABLED=false`），且全链路自动脱敏 PIN。
+编辑 `/volume1/docker/pixel-photo-sync/.env` 后执行 `docker compose up -d` 立即生效（无需重建镜像）：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `BATCH_MAX_BYTES` | `5368709120` (5 GB) | 手机在机动态蓄水池目标上限（始终受 `手机剩余空间 - MIN_DEVICE_FREE_MB` 动态钳位）。 |
+| `BATCH_MAX_FILES` | `3000` | 单池子最大文件数上限，避免小图过早截断。 |
+| `POOL_REFILL_MIN_BYTES` | `1073741824` (1 GB) | 滑窗补池水位：池子腾出 `≥ 1 GB` 时立刻原地补齐到 `5 GB`；设 `0` 可退回传统「清空到 0 再推下一批」模式。 |
+| `ACCOUNT_TURN_HOURS` | `12` | 单账号粘滞轮次小时数（跑满 12 小时且另一账号有待传时自动排空切换）；设 **`0`** 表示「当前账号 100% 同步完再切下一个」。 |
+| `MIN_DEVICE_FREE_MB` | `4096` (4 GB) | Pixel 1 最低剩余空间保护底线。 |
+| `PERIODIC_FREEUP_SEC` | `1200` (20 分钟) | 定时触发原生清理的间隔秒数。 |
+| `FREEUP_SETTLE_TIMEOUT_SEC` | `600` (10 分钟) | `freed_ok` 后等待 MediaStore 异步删文件结算的硬上限。 |
+| `FREEUP_SETTLE_QUIET_SEC` | `45` (45 秒) | 自适应静默收敛：只要每 3 秒还有文件在减少就持续刷新计时，连续 45 秒无新减少即刻完成结算。 |
+| `MAX_STUCK_FREEUP_ATTEMPTS` | `12` | 连续空闲且未释放多少次才报 `stuck`（活跃上传 TX 期间的 `nothing_to_free_up` 不计次）。 |
+| `API_ENABLED` / `API_PORT` / `API_LAN_ONLY` | `true` / `8765` / `true` | 油猴脚本直连的内网 API 开关、端口与仅放行私网 IP 开关（共享 `API_TOKEN` 配在 `.secrets.env`）。 |
+
+---
+
+## 3. Telegram Topic 7 告警含义与处置速查
 
 | 告警关键词 | 原因 | 处置方式 |
 |---|---|---|
-| `PIN 熔断暂停` | 某账号连续 2 次锁屏 PIN 校验失败，已自动暂停防触发 Android 锁屏惩罚 | 检查 `/volume1/docker/pixel-photo-sync/.secrets.env` 中对应 `PIN_*`，修正后 `docker compose restart pixel-photo-sync`，再执行 `pixel-sync resume --account <acc>` |
+| `PIN 熔断暂停` | 某账号连续 2 次锁屏 PIN 校验失败，已自动暂停防触发系统锁定 | 检查 `.secrets.env` 中 `PIN_*`，修正后 `docker compose restart pixel-photo-sync` 再 `pixel-sync resume --account <acc>` |
 | `检测到设备已接入 USB...授权 ADB` | Pixel 1 显示 `unauthorized` | 解锁手机勾选「一律允许使用这台计算机进行调试」并确认 |
-| `源目录异常` | 照片源目录不可达或为空，程序已 Fail-Closed 拒绝打包且**未误标缺失** | 检查 `/volume1/homes/*/Photos` 权限与挂载状态 |
-| `异常清空拦截` (`wipe_guard`) | 非 `freed_ok` 授权窗口内发生文件消失（疑似手机端手动误删），程序已置 `stuck` 拒绝误标已备份 | 核对手机与 Google Photos 云端；若确认已备份或需重传，执行 `pixel-sync abandon-batch --batch-id <ID>` |
-| `批次滞留提醒` (`stuck`) | 经 6 次原生释放空间仍有文件未清（常见原因：`PixelSync_*` 备份开关未开、网络异常或 Photos UI 改版） | 查看 `/volume1/docker/pixel-photo-sync/data/logs/ui_dump_<account>.xml` 定位界面卡点；确认设备文件夹备份开关已开 |
-| `电池温度达到 42.0°C` | 触发滞回温控，已 `force-stop` Photos 并熄屏降温 | 无需人工干预，降至 `≤36.0°C` 自动恢复；如频繁触发请改善 Pixel 1 散热或改用小电流充电头 |
-| `ADB 推送连续失败` / `SHA-256 校验失败` | USB 线缆松动、空间异常或副用户 MediaStore 写入受阻 | 先运行 `pixel-sync inspect-profiles` 检查连接与 `adb_mediastore_accessible`，排除线缆/解锁问题后重试 |
-| `批次结单含失败项` | 生产模式批次完成但包含封装/推送失败项 | 执行 `pixel-sync failed --account <acc>` 查原因，修复后执行 `pixel-sync retry-failed --account <acc>` |
+| `源目录异常` | 照片源目录不可达或为空，已 Fail-Closed 拒绝打包且未误标缺失 | 检查 `/volume1/homes/*/Photos` 权限与挂载状态 |
+| `异常清空拦截` (`wipe_guard`) | 非 `freed_ok` 授权窗口内文件消失（疑似手动误删或超长删尾） | 核对手机与云端；如确认已备份或需重传，执行 `pixel-sync abandon-batch --batch-id <ID>` |
+| `批次滞留提醒` (`stuck`) | 空闲态连续多次原生清理仍有未清项 | 查看 `data/logs/ui_dump_<account>.xml` 定位界面卡点；确认 `相机` 备份开关开启 |
+| `电池温度达到 42.0°C` | 触发滞回温控，已 `force-stop` Photos 并熄屏降温 | 降至 `≤36.0°C` 自动恢复，无需人工干预 |
+| `批次结单含失败项` | 批次中有单文件封包/源缺失异常 | 运行 `pixel-sync failed --account <acc>` 查看原因，修复后 `pixel-sync retry-failed --account <acc>` |
 
 ---
 
-## 3. 常见故障排错 SOP
+## 4. 常见故障排错 SOP
 
-### 3.1 Pixel 1 显示 `not_found` 或 USB-ADB 断连
-1. 在群晖 `192.0.2.10` 检查直通 USB 与容器 ADB：
-   ```bash
-   lsusb | grep -i google
-   docker exec pixel-photo-sync adb devices -l
-   ```
-2. 若群晖本机 `lsusb` 也看不到 Pixel 1，请检查物理线缆及 PVE VM <VMID> 的 USB 端口透传（参考 [`deploy/PVE-VMID-USB-PASSTHROUGH.md`](../deploy/PVE-VMID-USB-PASSTHROUGH.md)）。
-3. 若群晖 `lsusb` 能看到但容器内 `adb` 卡住，重启容器内本地 ADB 服务：
-   ```bash
-   docker exec pixel-photo-sync adb kill-server && docker exec pixel-photo-sync adb devices -l
-   ```
+### 4.1 油猴脚本提示无法连接群晖 API (`http://192.0.2.10:8765`)
+1. 在群晖确认接口存活：`curl -s http://192.0.2.10:8765/api/v1/health`。
+2. 确认浏览器在家庭内网（`API_LAN_ONLY=true` 仅放行私网 IP），且 Tampermonkey/Violentmonkey 弹出的 `@connect 192.0.2.10` 权限已点「始终允许」。
+3. 若报 `401 Invalid or missing API token`，点击油猴面板右上角 `⚙️` 核对 `.secrets.env` 中的共享 `API_TOKEN`。
 
-### 3.2 Google Photos 更新导致「释放空间」按钮找不到
-1. 查看最新 UI 快照（写盘前已自动清洗所有 `password="true"` 与 PIN 节点）：
-   ```bash
-   cat /volume1/docker/pixel-photo-sync/data/logs/ui_dump_alice.xml
-   ```
-2. 核对按钮的 `resource-id`、`text` 与 `content-desc`，对照 `app/adb_ctrl.py` 中 `trigger_native_free_up_space` 的匹配模式微调后重新 `docker compose up -d --build`。
-3. 再次确认两个 Profile 的 Play 商店已关闭 Google Photos 自动更新。
+### 4.2 Pixel 1 显示 `not_found` 或 USB-ADB 断连
+1. 群晖检查：`lsusb | grep -i google` 与 `docker exec pixel-photo-sync adb devices -l`。
+2. 若容器内 `adb` 卡住：`docker exec pixel-photo-sync adb kill-server && docker exec pixel-photo-sync adb devices -l`。
 
-### 3.3 批次卡在 `stuck` / 暂停账号阻塞兄弟账号
-为防止撑爆 16GB/32GB 手机，流水线采用**全机单活跃批次互斥**。如果某账号批次卡在 `stuck` 阻塞另一账号：
-1. 查看活跃批次 ID：`docker exec pixel-photo-sync pixel-sync status`
-2. 安全中止该批次（未备份项会自动归还 `pending`）：
-   ```bash
-   docker exec pixel-photo-sync pixel-sync abandon-batch --batch-id <BATCH_ID> --reason "manual_unblock"
-   ```
-
-### 3.4 调大批次上限或修改同步节奏
-编辑 `/volume1/docker/pixel-photo-sync/.env` 后执行 `docker compose up -d` 立即生效（无需重建镜像）：
-- `BATCH_MAX_BYTES=2147483648`（默认 `2 GB`，32GB 机器空间充裕时可调至 `4294967296`）
-- `BATCH_MAX_FILES=200`（默认 `200` 文件）
-- `MIN_DEVICE_FREE_MB=4096`（始终保留 `≥4 GB` 防系统卡死）
-- `FREEUP_SETTLE_TIMEOUT_SEC=60`（`freed_ok` 后轮询本地/MediaStore 清空结算的秒数上限，最大 `300`）
+### 4.3 Google Photos 更新导致原生释放空间 UI 变化
+1. 查看已自动脱敏的 UI 快照：`cat /volume1/docker/pixel-photo-sync/data/logs/ui_dump_<account>.xml`。
+2. 对照 `app/adb_ctrl.py` 的 `trigger_native_free_up_space` 与 `_native_delete_from_device_in_camera` 更新控件选择器后 `docker compose up -d --build`。
 
 ---
 
-## 4. 单节点灾备重建 SOP
+## 5. 单节点灾备重建 SOP
 
-1. 确保群晖 DSM 已安装官方 **Container Manager** 套件。
+1. 确保群晖 DSM 已安装 **Container Manager** 并已将 Pixel 1 USB 口透传给群晖 VM。
 2. 克隆私有仓至 `/volume1/docker/pixel-photo-sync`：
    ```bash
    git clone git@github.com:comicchang/pixel-photo-sync.git /volume1/docker/pixel-photo-sync
    ```
-3. 补齐 `.env`、`.secrets.env`（`chmod 600`）与 `profiles.json`（填入两账号 `google_email`），确保已透传 Pixel 1 USB 口至群晖 VM。
-4. 执行 `cd /volume1/docker/pixel-photo-sync && docker compose up -d --build` 即可一键恢复服务。
+3. 补齐 `.env`、`.secrets.env`（`chmod 600`）与 `profiles.json`，执行 `docker compose up -d --build` 即可一键恢复。

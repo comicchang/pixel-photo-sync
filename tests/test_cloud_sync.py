@@ -1877,6 +1877,135 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(b["freeup_attempts"], 1)
             disp.db.close()
 
+    def test_lan_api_server_multi_account_auth_and_end_to_end_flow(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from dataclasses import replace
+
+        from app.api_server import _is_lan_ip, create_api_server
+
+        # 1) LAN IP helper checks (IPv4, IPv4-mapped IPv6, public IP rejected)
+        self.assertTrue(_is_lan_ip("192.168.1.10"))
+        self.assertTrue(_is_lan_ip("::ffff:192.168.1.10"))
+        self.assertTrue(_is_lan_ip("127.0.0.1"))
+        self.assertFalse(_is_lan_ip("8.8.8.8"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc1 = _make_account(root, "alice", uid=0, transport="adb", google_email="alice@example.com")
+            acc2 = _make_account(root, "bob", uid=10, transport="adb", google_email="bob@example.com")
+            cfg = replace(
+                _make_test_config(root, (acc1, acc2)),
+                api_enabled=True,
+                api_host="127.0.0.1",
+                api_port=0,  # OS-assigned ephemeral port
+                api_token="shared-secret-token-xyz",
+                api_lan_only=True,
+            )
+            db = ProgressDB(cfg.db_path)
+            db.upsert_discovered("alice", "2026/IMG_9001.JPG", "photo", 12345, 1700000100.0)
+            db.commit()
+            db.close()
+
+            srv = create_api_server(cfg)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method: str, path: str, body: dict | None = None, token: str | None = "shared-secret-token-xyz"):
+                headers = {}
+                if token is not None:
+                    headers["Authorization"] = f"Bearer {token}"
+                data = None
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                    data = json.dumps(body).encode("utf-8")
+                r = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+            try:
+                # 2) Missing/wrong token rejected with 401
+                code_noauth, _ = req("GET", "/api/v1/status?with_device=0", token=None)
+                self.assertEqual(code_noauth, 401)
+                code_bad, _ = req("GET", "/api/v1/status?with_device=0", token="wrong")
+                self.assertEqual(code_bad, 401)
+
+                # 3) Shared token accesses status with BOTH Google emails & zero PIN exposure
+                code_st, st = req("GET", "/api/v1/status?with_device=0")
+                self.assertEqual(code_st, 200)
+                self.assertTrue(st["ok"])
+                emails = {a["name"]: a["google_email"] for a in st["accounts"]}
+                self.assertEqual(emails, {"alice": "alice@example.com", "bob": "bob@example.com"})
+                self.assertNotIn("pin", json.dumps(st).lower())
+
+                # 4) Cross-account email mismatch on POST /api/v1/inventory MUST fail-closed (400)!
+                inv_bad = {
+                    "account": "alice",
+                    "google_email": "bob@example.com",
+                    "exported_at": _fresh_iso(),
+                    "total": 0,
+                    "items": [],
+                }
+                code_mis, _ = req("POST", "/api/v1/inventory?apply=0", body=inv_bad)
+                self.assertEqual(code_mis, 400)
+
+                # 5) Valid inventory upload -> dry-run preview -> import-apply -> plan-cleanup!
+                inv_ok = {
+                    "account": "alice",
+                    "google_email": "alice@example.com",
+                    "exported_at": _fresh_iso(),
+                    "total": 1,
+                    "items": [
+                        {
+                            "mediaKey": "MK1",
+                            "dedupKey": "DK1",
+                            "fileName": "IMG_9001.JPG",
+                            "size": 12345,
+                            "timestamp": 1700000100000,
+                            "resWidth": 4032,
+                            "resHeight": 3024,
+                            "isLivePhoto": False,
+                            "isOriginalQuality": True,
+                            "takesUpSpace": False,
+                            "isOwned": True,
+                        }
+                    ],
+                }
+                code_up, up = req("POST", "/api/v1/inventory?apply=0", body=inv_ok)
+                self.assertEqual(code_up, 200)
+                self.assertEqual(up["import_result"]["total_skipped"], 1)
+                self.assertEqual(up["import_result"]["applied_skipped"], 0)
+
+                code_ap, ap = req("POST", "/api/v1/import-apply", body={"account": "alice", "google_email": "alice@example.com"})
+                self.assertEqual(code_ap, 200)
+                self.assertEqual(ap["import_result"]["applied_skipped"], 1)
+
+                code_pl, pl = req("POST", "/api/v1/plan-cleanup", body={"account": "alice", "google_email": "alice@example.com"})
+                self.assertEqual(code_pl, 200)
+                self.assertEqual(pl["plan"]["google_email"], "alice@example.com")
+                self.assertEqual(pl["summary"]["total_to_trash"], 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 6) Refuses unauthenticated server when API_LAN_ONLY=false (fail-closed!)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_unsafe = replace(
+                _make_test_config(root, (_make_account(root),)),
+                api_enabled=True,
+                api_token="",
+                api_lan_only=False,
+            )
+            with self.assertRaises(ValueError):
+                create_api_server(cfg_unsafe)
+
 
 if __name__ == "__main__":
     unittest.main()
