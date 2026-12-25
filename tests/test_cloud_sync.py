@@ -1008,6 +1008,7 @@ class TestRedTeamRegressions(unittest.TestCase):
 
             info = DeviceInfo(serial="S1", state="device", current_user_id=10, battery_temp_c=30.0, wifi_connected=True)
             with patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "freed_ok", "detail": "ok"}), \
+                 patch.object(disp.adb, "get_photos_tx_bytes", return_value=None), \
                  patch.object(disp, "_get_remaining_output_names", side_effect=fake_remaining), \
                  patch("time.sleep", side_effect=fake_sleep), \
                  patch("time.monotonic", side_effect=lambda: fake_clock["t"]):
