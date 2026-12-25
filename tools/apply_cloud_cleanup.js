@@ -75,6 +75,8 @@
       `账号邮箱不匹配，拒绝执行！当前浏览器登录="${signedInEmail}"，但清理计划归属="${planEmail}" (account=${plan.account})。请切换到对应 Google 账号标签页再运行！`
     );
   }
+  const userPrefixMatch = window.location.pathname.match(/^(\/u\/\d+)(?:\/|$)/);
+  const apiBase = userPrefixMatch ? `${userPrefixMatch[1]}/_/PhotosUi/data/batchexecute` : `/_/PhotosUi/data/batchexecute`;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   async function rpc(rpcid, requestData, attempt = 1) {
@@ -88,7 +90,7 @@
       pageId: "none",
       rt: "c",
     });
-    const resp = await fetch(`/_/PhotosUi/data/batchexecute?${qs}`, {
+    const resp = await fetch(`${apiBase}?${qs}`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
       body,

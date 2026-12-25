@@ -21,6 +21,8 @@
   }
   console.log(`[pixel-sync] 账号映射核对：Google 邮箱 "${signedInEmail || "未知"}" <==> 本地账号 "${ACCOUNT_LABEL}"`);
 
+  const userPrefixMatch = window.location.pathname.match(/^(\/u\/\d+)(?:\/|$)/);
+  const apiBase = userPrefixMatch ? `${userPrefixMatch[1]}/_/PhotosUi/data/batchexecute` : `/_/PhotosUi/data/batchexecute`;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   async function rpc(rpcid, requestData, attempt = 1) {
@@ -34,7 +36,7 @@
       pageId: "none",
       rt: "c",
     });
-    const resp = await fetch(`/_/PhotosUi/data/batchexecute?${qs}`, {
+    const resp = await fetch(`${apiBase}?${qs}`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
       body,
