@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug in the dispatcher, MediaStoreIO helper, LAN API, or Browser Userscript
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please strip any real private IP addresses, Google emails, lock-screen PINs, and API tokens before submitting.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Dispatcher / 5 GB Sliding Pool
+        - MotionPhoto2 Muxer / Metadata
+        - USB-ADB / Multi-User MediaStoreIO
+        - LAN HTTP API (:8765)
+        - Browser Userscript (v2)
+        - Docker / Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior and expected outcome.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / CLI Output
+      description: Output of `pixel-sync status` or `docker logs --tail 50 pixel-photo-sync` (sanitized).
+      render: shell
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., Synology DSM 7.2 / Docker 24.x / Pixel XL Android 10 / Tampermonkey 5.x"
+    validations:
+      required: true

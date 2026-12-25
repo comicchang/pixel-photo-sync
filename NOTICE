@@ -1,0 +1,35 @@
+# NOTICE — License Classification & Third-Party Attributions
+
+## Project License Classification
+
+`pixel-photo-sync` is distributed under the **MIT + NO CLAUDE License (MITNC-1.0)**
+(`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Because Section 2 excludes a
+named corporate entity, MITNC-1.0 is a **source-available** license rather than
+an OSI-approved open-source license. See [`LICENSE`](LICENSE) for full terms.
+
+## Third-Party Components (Installed at Container Build Time, Not Vendored)
+
+This repository does **not** vendor third-party source trees or binaries. When
+building the Docker image via [`Dockerfile`](Dockerfile), the following external
+components are fetched under their own licenses:
+
+| Component | Upstream | License | Integration Boundary |
+|---|---|---|---|
+| **MotionPhoto2** | `PetrVys/MotionPhoto2` (pinned commit `ff46699215f1071ada579140d73994a4be29a399`) | MIT | Installed into `/opt/motionphoto2` during Docker build; invoked by `app/muxer.py` |
+| **PyExifTool** | `sylikc/pyexiftool` (`0.5.6`) | Dual-licensed GPL-3.0-or-later / BSD-3-Clause (used under BSD-3-Clause) | Installed via `pip` in container |
+| **lxml** | `lxml/lxml` (`5.3.1`) | BSD-3-Clause | Installed via `pip` in container |
+| **ExifTool** | `libimage-exiftool-perl` (Phil Harvey) | Artistic License 1.0 / GPL-1.0-or-later | System CLI installed via `apt`; invoked as an external process |
+| **Android Debug Bridge (`adb`)** | Debian `adb` package (AOSP) | Apache-2.0 | System CLI installed via `apt`; invoked as an external process |
+
+## Technique & Research Attributions
+
+- **Physical OLED Display Power Control**: The `SurfaceControl.setDisplayPowerMode(token, 0)`
+  invocation in [`tools/mediastore_io/MediaStoreIO.java`](tools/mediastore_io/MediaStoreIO.java)
+  follows the well-known Android shell display-off pattern popularized by
+  Genymobile's `scrcpy` (Apache-2.0), implemented cleanly from scratch in Java.
+
+## Independent Project Notice
+
+Pixel Photo Sync is an independent personal-archiving project and is not
+affiliated with, endorsed by, or sponsored by Google LLC, Apple Inc., or
+Synology Inc. All product names and trademarks belong to their respective owners.

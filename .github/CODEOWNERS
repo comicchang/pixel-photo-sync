@@ -1,0 +1,6 @@
+# Default maintainer review ownership
+* @comicchang
+/app/ @comicchang
+/tools/mediastore_io/ @comicchang
+/app/assets/mediastore_io.jar @comicchang
+/.github/ @comicchang
