@@ -30,7 +30,6 @@ RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" lxml==5.3.1 PyExifTool==0.5
 WORKDIR /app
 COPY app /app/app
 COPY tests /app/tests
-COPY tools/pixel-photo-sync.user.js /app/tools/pixel-photo-sync.user.js
 
 RUN printf "#!/bin/sh\nexec python3 -m app.cli \"\$@\"\n" >/usr/local/bin/pixel-sync \
     && chmod +x /usr/local/bin/pixel-sync

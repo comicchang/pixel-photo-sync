@@ -9,7 +9,7 @@
 ## 1. 安装与一次性配置
 
 1. 在浏览器安装 **Tampermonkey**、**Violentmonkey** 或 **Greasemonkey 4+**。
-2. 在家庭内网浏览器中直接打开 **`http://192.0.2.10:8765/pixel-photo-sync.user.js`**，油猴扩展会自动弹出安装/更新页，点击「安装」即可（内置 `@updateURL` / `@downloadURL`，后续容器升级后支持自动检查更新；也可直接复制 [`tools/pixel-photo-sync.user.js`](../tools/pixel-photo-sync.user.js)）。
+2. 在已登录 GitHub 的浏览器中直接打开 **`https://github.com/comicchang/pixel-photo-sync/raw/main/tools/pixel-photo-sync.user.js`**，油猴扩展会自动弹出安装/更新页，点击「安装」即可（内置 `@updateURL` / `@downloadURL`，后续直接在插件里检查更新）。
 3. 打开任意一个 Google Photos 主图库页面（`https://photos.google.com/` 或 `/u/1/`、`/u/2/`），点击右下角 **`📷 Pixel Sync`** → 右上角 **`⚙️`**，填写：
    - **群晖 API 地址**：`http://192.0.2.10:8765`
    - **共享 API Token**：填写群晖 `.secrets.env` 中的 `API_TOKEN`（如服务端留空免 Token，此处也留空）

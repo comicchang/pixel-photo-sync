@@ -22,15 +22,6 @@ log = logging.getLogger("api")
 
 MAX_INVENTORY_BODY_BYTES = 256 * 1024 * 1024  # 256 MB (handles 200k+ item libraries)
 DEVICE_CACHE_TTL_SEC = 15.0
-USERSCRIPT_PATH = Path(__file__).resolve().parent.parent / "tools" / "pixel-photo-sync.user.js"
-
-
-def _extract_userscript_meta(script_text: str) -> str:
-    start = script_text.find("// ==UserScript==")
-    end = script_text.find("// ==/UserScript==")
-    if start == -1 or end == -1 or end < start:
-        return script_text
-    return script_text[start : end + len("// ==/UserScript==")] + "\n"
 
 
 def _is_lan_ip(raw_ip: str) -> bool:
@@ -184,48 +175,8 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _serve_userscript(self, parsed_path: str, head_only: bool = False) -> None:
-            if cfg.api_lan_only and not _is_lan_ip(self.client_address[0]):
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "LAN-only API"})
-                return
-            if not USERSCRIPT_PATH.is_file():
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Userscript file not found"})
-                return
-            text = USERSCRIPT_PATH.read_text(encoding="utf-8")
-            if parsed_path.endswith(".meta.js"):
-                text = _extract_userscript_meta(text)
-            raw = text.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/javascript; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(raw)
-
-        def do_HEAD(self) -> None:
-            parsed = urlparse(self.path)
-            if parsed.path in ("/pixel-photo-sync.user.js", "/pixel-photo-sync.meta.js"):
-                self._serve_userscript(parsed.path, head_only=True)
-                return
-            if parsed.path == "/api/v1/health":
-                if cfg.api_lan_only and not _is_lan_ip(self.client_address[0]):
-                    self.send_response(HTTPStatus.FORBIDDEN)
-                    self.end_headers()
-                    return
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                return
-            self.send_response(HTTPStatus.NOT_FOUND)
-            self.end_headers()
-
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path in ("/pixel-photo-sync.user.js", "/pixel-photo-sync.meta.js"):
-                self._serve_userscript(parsed.path, head_only=False)
-                return
-
             if parsed.path == "/api/v1/health":
                 if cfg.api_lan_only and not _is_lan_ip(self.client_address[0]):
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "LAN-only API"})
