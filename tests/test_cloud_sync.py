@@ -2113,6 +2113,93 @@ class TestRedTeamRegressions(unittest.TestCase):
                 res = adb.trigger_native_free_up_space("S1", acc)
             self.assertEqual(res["outcome"], "freed_ok")
 
+    def test_verify_motion_photo_allows_small_xmp_compaction_when_video_sha_matches(self) -> None:
+        """Regression: HEIC XMP rewrite can compact ~1-2 KB of existing XMP padding while keeping full video SHA-256 intact."""
+        from app.muxer_wrap import verify_motion_photo
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_vid = root / "IMG_3552.MOV"
+            vid_bytes = b"ftypqt  " + (b"\xAB" * 50000)
+            src_vid.write_bytes(vid_bytes)
+            src_img_size = 1_742_687
+
+            # Case 1: Benign -1320 B XMP compaction with exact video SHA-256 -> PASS
+            out_ok = root / "ok.heic"
+            img_compacted = b"\x00" * (src_img_size - 1320)
+            out_ok.write_bytes(img_compacted + vid_bytes)
+
+            class FakeET:
+                def get_metadata(self, _paths):
+                    return [
+                        {
+                            "XMP:MotionPhoto": 1,
+                            "XMP:DirectoryItemMime": ["image/heic", "video/quicktime"],
+                            "XMP:DirectoryItemLength": [0, len(vid_bytes)],
+                        }
+                    ]
+
+            info = verify_motion_photo(FakeET(), out_ok, src_img_size=src_img_size, src_vid_size=len(vid_bytes), src_vid_path=src_vid)
+            self.assertEqual(info["MotionPhoto"], "1")
+            self.assertEqual(info["VerifiedVideoBytes"], len(vid_bytes))
+
+            # Case 2: Genuine >64 KB image truncation -> STILL REJECTED
+            out_trunc = root / "trunc.heic"
+            out_trunc.write_bytes((b"\x00" * (src_img_size - 100_000)) + vid_bytes)
+            with self.assertRaises(RuntimeError):
+                verify_motion_photo(FakeET(), out_trunc, src_img_size=src_img_size, src_vid_size=len(vid_bytes), src_vid_path=src_vid)
+
+    def test_freeup_retries_transient_ui_dump_and_uses_clear_task(self) -> None:
+        """Regression: _ensure_photos_ready uses --activity-clear-task and transient None UI dumps retry cleanly."""
+        import xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb", google_email="bob@example.com")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+
+            xml_stale_sub = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/close_button" '
+                'clickable="true" bounds="[14,98][182,266]"/>'
+                '<node package="com.google.android.apps.photos" resource-id="com.google.android.apps.photos:id/free_up_button" '
+                'text="释放 2.22 GB 空间" clickable="true" bounds="[100,1800][900,1920]"/>'
+                '</hierarchy>'
+            )
+            xml_home = ET.fromstring(
+                '<hierarchy><node package="com.google.android.apps.photos" '
+                'resource-id="com.google.android.apps.photos:id/selected_account_disc" '
+                'content-desc="bob@example.com" clickable="true" bounds="[1200,100][1400,260]"/></hierarchy>'
+            )
+            xml_menu = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.apps.photos" text="bob@example.com" bounds="[0,0][100,100]"/>'
+                '<node package="com.google.android.apps.photos" text="释放此设备的空间" clickable="true" bounds="[100,1800][800,1920]"/>'
+                '</hierarchy>'
+            )
+            xml_none = ET.fromstring(
+                '<hierarchy><node package="com.google.android.apps.photos" text="没有可释放的空间" bounds="[100,500][900,700]"/></hierarchy>'
+            )
+            # First dump after closing subscreen returns None (animation), second succeeds;
+            # First dump after tapping avatar returns None (drawer animation), second succeeds.
+            dumps = iter([xml_stale_sub, None, xml_home, None, xml_menu, xml_none])
+            launch_kwargs: list[dict] = []
+
+            def fake_launch(serial, pkg, android_user_id=0, clear_task=False):
+                launch_kwargs.append({"uid": android_user_id, "clear_task": clear_task})
+                return True
+
+            with patch.object(adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(adb, "_shell", return_value=(0, "", "")), \
+                 patch.object(adb, "_launch_app", side_effect=fake_launch), \
+                 patch.object(adb, "set_display_power", return_value=True), \
+                 patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "_dump_ui_xml", side_effect=lambda *a, **k: next(dumps)), \
+                 patch("time.sleep"):
+                res = adb.trigger_native_free_up_space("S1", acc)
+            self.assertEqual(res["outcome"], "nothing_to_free_up")
+            self.assertTrue(launch_kwargs and launch_kwargs[0]["clear_task"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -769,11 +769,11 @@ class AdbController:
             except RuntimeError as exc:
                 log.warning("MEDIA_SCANNER_SCAN_FILE timed out for %s (non-fatal; MediaProvider scans asynchronously): %s", name, exc)
 
-    def _launch_app(self, serial: str, pkg: str, android_user_id: int = 0) -> bool:
+    def _launch_app(self, serial: str, pkg: str, android_user_id: int = 0, clear_task: bool = False) -> bool:
         """
         Launch an app strictly for `android_user_id`:
         1) Resolve exact launcher component via `cmd package resolve-activity --brief --user <uid> <pkg>`
-           and invoke `am start --user <uid> -n <component>`.
+           and invoke `am start --user <uid> -n <component>` (optionally with `--activity-clear-task`).
         2) Fall back to `monkey` ONLY after verifying current foreground user == android_user_id.
         """
         rc_r, out_r, _ = self._shell(
@@ -782,7 +782,8 @@ class AdbController:
         )
         comp = out_r.strip()
         if rc_r == 0 and "/" in comp and "No activity" not in comp:
-            rc_s, out_s, _ = self._shell(serial, f"am start --user {android_user_id} -n {shlex.quote(comp)}")
+            extra = " --activity-clear-task" if clear_task else ""
+            rc_s, out_s, _ = self._shell(serial, f"am start --user {android_user_id} -n {shlex.quote(comp)}{extra}")
             if rc_s == 0 and "Error" not in out_s and "SecurityException" not in out_s:
                 return True
 
@@ -933,6 +934,22 @@ class AdbController:
             save_to.parent.mkdir(parents=True, exist_ok=True)
             save_to.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8", errors="replace")
         return root
+
+    def _dump_ui_xml_with_retry(
+        self,
+        serial: str,
+        save_to: Path | None = None,
+        retries: int = 3,
+        delay_sec: float = 1.5,
+    ) -> ET.Element | None:
+        """Retry transient uiautomator dump misses during Android screen animations while staying fail-closed."""
+        for attempt in range(max(1, retries)):
+            root = self._dump_ui_xml(serial, save_to)
+            if root is not None:
+                return root
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+        return None
 
     @staticmethod
     def _is_photos_anr(root: ET.Element) -> bool:
@@ -1264,7 +1281,7 @@ class AdbController:
         return True, f"user_{acc.android_user_id}_ready"
 
     def _ensure_photos_ready(self, serial: str, acc: AccountProfile, dump_path: Path) -> ET.Element | None:
-        if not self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id):
+        if not self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id, clear_task=True):
             return None
         for attempt in range(3):
             time.sleep(4.0)
@@ -1275,7 +1292,7 @@ class AdbController:
                 log.warning("[%s] Google Photos ANR detected (attempt %d/3); restarting Photos...", acc.name, attempt + 1)
                 self._shell(serial, f"am force-stop --user {acc.android_user_id} {PHOTOS_PKG} 2>/dev/null || true")
                 time.sleep(1.0)
-                self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id)
+                self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id, clear_task=True)
                 continue
             if any(n.attrib.get("package") == PHOTOS_PKG for n in root.iter("node")):
                 return root
@@ -1308,22 +1325,29 @@ class AdbController:
                 ok_neg, info_neg = self._find_and_tap(
                     serial,
                     root,
-                    res_id_pattern=r"negative_button|dismiss_button|skip_button",
+                    res_id_pattern=r"negative_button|dismiss_button|skip_button|close_button",
                     text_pattern=r"^(以后再说|暂不|不了|跳过|Not now|No thanks|Skip|Dismiss)$",
                     clickable_only=True,
                     allowed_packages=(PHOTOS_PKG,),
                 )
                 if ok_neg:
-                    log.info("[%s] Dismissed Google Photos promo dialog: %s", acc.name, info_neg)
+                    log.info("[%s] Dismissed Google Photos dialog/subscreen: %s", acc.name, info_neg)
                     time.sleep(2.0)
                 else:
                     self._shell(serial, "input keyevent KEYCODE_BACK")
                     time.sleep(1.5)
-                new_root = self._dump_ui_xml(serial, dump_path)
+                new_root = self._dump_ui_xml_with_retry(serial, dump_path, retries=3, delay_sec=1.5)
                 if new_root is None:
                     result["outcome"] = "ui_dump_failed"
                     result["detail"] = "Failed to refresh UI dump after dismissing dialog/back (refusing stale tap)"
                     return result
+                if not any(n.attrib.get("package") == PHOTOS_PKG for n in new_root.iter("node")):
+                    relaunched = self._ensure_photos_ready(serial, acc, dump_path)
+                    if relaunched is None:
+                        result["outcome"] = "ui_dump_failed"
+                        result["detail"] = "Google Photos exited after back press and failed to relaunch"
+                        return result
+                    new_root = relaunched
                 root = new_root
 
             ok, info = self._find_and_tap(
@@ -1339,7 +1363,7 @@ class AdbController:
             log.info("[%s] Tapped Photos account icon: %s", acc.name, info)
             time.sleep(2.5)
 
-            root = self._dump_ui_xml(serial, dump_path)
+            root = self._dump_ui_xml_with_retry(serial, dump_path, retries=3, delay_sec=1.5)
             if root is None:
                 result["outcome"] = "ui_dump_failed"
                 result["detail"] = "Failed to dump account menu UI"
@@ -1608,7 +1632,7 @@ class AdbController:
         if self.get_current_user(serial) != expected_fg_uid:
             return {"outcome": "user_changed_mid_freeup", "detail": "Android user changed before Camera fallback"}
 
-        root = self._dump_ui_xml(serial, dump_path)
+        root = self._dump_ui_xml_with_retry(serial, dump_path, retries=3, delay_sec=1.5)
         if root is None:
             return {"outcome": "ui_dump_failed", "detail": "Failed to dump Google Photos Home for Camera fallback"}
         if self._is_photos_anr(root):
@@ -1630,7 +1654,7 @@ class AdbController:
         log.info("[%s] Camera fallback tapped Collections tab: %s", acc.name, info_col)
         time.sleep(2.0)
 
-        root = self._dump_ui_xml(serial, dump_path)
+        root = self._dump_ui_xml_with_retry(serial, dump_path, retries=3, delay_sec=1.5)
         if root is None:
             return {"outcome": "ui_dump_failed", "detail": "Failed to dump Collections tab"}
 
@@ -1657,7 +1681,7 @@ class AdbController:
         log.info("[%s] Camera fallback entered Camera folder: %s", acc.name, info_cam)
         time.sleep(2.5)
 
-        root = self._dump_ui_xml(serial, dump_path)
+        root = self._dump_ui_xml_with_retry(serial, dump_path, retries=3, delay_sec=1.5)
         if root is None:
             return {"outcome": "ui_dump_failed", "detail": "Failed to dump Camera folder UI"}
         if self._is_photos_anr(root):

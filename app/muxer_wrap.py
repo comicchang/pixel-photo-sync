@@ -73,9 +73,13 @@ def verify_motion_photo(
     if not fpath.exists():
         raise RuntimeError(f"Output file missing: {fpath}")
     out_size = fpath.stat().st_size
-    if out_size < src_img_size + src_vid_size:
+    # Allow bounded metadata/XMP box compaction (<= 64 KB and <= 5% of image size) when rewriting HEIC/JPEG XMP;
+    # real truncation is caught both by this floor and by full embedded video SHA-256 verification below.
+    max_meta_compaction = min(65536, max(4096, int(src_img_size * 0.05)))
+    min_expected_size = src_img_size + src_vid_size - max_meta_compaction
+    if out_size <= src_vid_size or out_size < min_expected_size:
         raise RuntimeError(
-            f"Output smaller than src_img+src_vid ({out_size} < {src_img_size + src_vid_size}), data may be truncated"
+            f"Output smaller than expected src_img+src_vid ({out_size} < {min_expected_size}, raw_sum={src_img_size + src_vid_size}), data may be truncated"
         )
 
     metas = et.get_metadata([str(fpath)])
@@ -110,6 +114,12 @@ def verify_motion_photo(
             f"Invalid embedded video length in XMP ({vid_len} vs src_vid={src_vid_size}, out_size={out_size})"
         )
 
+    img_part_size = out_size - vid_len
+    if img_part_size < max(1, src_img_size - max_meta_compaction):
+        raise RuntimeError(
+            f"Image portion unexpectedly shrunk after mux ({img_part_size} vs src_img={src_img_size})"
+        )
+
     mimes_list = [str(m).lower() for m in (raw_mimes if isinstance(raw_mimes, list) else ([raw_mimes] if raw_mimes else []))]
     if not any(m.startswith("video/") for m in mimes_list) or not any(m.startswith("image/") for m in mimes_list):
         raise RuntimeError(f"DirectoryItemMime must include both image/* and video/*: {raw_mimes}")
@@ -123,6 +133,13 @@ def verify_motion_photo(
         tail_sha = _sha256_path(fpath, offset=out_size - src_vid_size, length=src_vid_size) if vid_len != src_vid_size else head_sha
         if expected_vid_sha not in (head_sha, tail_sha):
             raise RuntimeError("Embedded video SHA-256 does not match source MOV (corrupt or truncated mux output)")
+
+    if out_size < src_img_size + src_vid_size:
+        log.info(
+            "Verified lossless MotionPhoto %s with benign XMP/box compaction (%d bytes; video SHA-256 exact match)",
+            fpath.name,
+            (src_img_size + src_vid_size) - out_size,
+        )
 
     return {
         "size": out_size,
