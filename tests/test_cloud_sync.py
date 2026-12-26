@@ -2352,6 +2352,32 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(res["outcome"], "freed_ok")
             self.assertEqual(taps.count("input tap 1000 1375"), 1)
 
+    def test_stage_item_rejects_sub_300ms_unbackuppable_video_fragment(self) -> None:
+        """Regression: tiny standalone <0.30s videos (e.g. 0.10s MOV) are rejected before pushing to Pixel 1."""
+        from app.muxer_wrap import stage_item
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            tiny_mov = src / "IMG_3626.MOV"
+            tiny_mov.write_bytes(b"0" * 180_000)
+
+            class FakeETShort:
+                def get_metadata(self, _paths):
+                    return [{"QuickTime:Duration": 0.10}]
+
+            with self.assertRaises(ValueError):
+                stage_item(FakeETShort(), src, root / "work", root / "stage", "video", "IMG_3626.MOV")
+
+            class FakeETOk:
+                def get_metadata(self, _paths):
+                    return [{"QuickTime:Duration": 1.25}]
+
+            out_name, out_sz, _ = stage_item(FakeETOk(), src, root / "work", root / "stage", "video", "IMG_3626.MOV")
+            self.assertEqual(out_sz, 180_000)
+            self.assertTrue((root / "stage" / out_name).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

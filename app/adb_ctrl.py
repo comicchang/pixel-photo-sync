@@ -2040,10 +2040,11 @@ class AdbController:
                     seen_pts.add(pt)
                     check_pts.append(pt)
             check_pts.sort(key=lambda p: p[1])
-            check_pts = [pt for pt in check_pts[:6] if pt not in skipped_on_viewport]
+            all_visible_pts = check_pts[:6]
+            check_pts = [pt for pt in all_visible_pts if pt not in skipped_on_viewport]
 
             if not check_pts:
-                if skipped_on_viewport and scroll_attempts < max_scroll_attempts:
+                if all_visible_pts and skipped_on_viewport and scroll_attempts < max_scroll_attempts:
                     scroll_attempts += 1
                     skipped_on_viewport.clear()
                     single_probe_mode = False
@@ -2179,7 +2180,10 @@ class AdbController:
                 time.sleep(1.0)
 
             deleted_rounds += 1
-            skipped_on_viewport.clear()
+            min_deleted_y = min(p[1] for p in target_pts)
+            # Keep skipped unbacked-up day groups strictly ABOVE the deleted group (their Y coordinate did not shift!)
+            # so subsequent rounds immediately bulk-delete everything below without re-probing the top blocker!
+            skipped_on_viewport = {p for p in skipped_on_viewport if p[1] < min_deleted_y}
             single_probe_mode = False
 
         if deleted_rounds > 0:

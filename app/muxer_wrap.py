@@ -252,6 +252,21 @@ def stage_item(
     final_path = staging_dir / final_name
     src_stat = src_path.stat()
     expected_size = src_stat.st_size
+    # Guard against corrupt/sub-300ms standalone video fragments that Google Photos permanently skips backing up
+    if item_type == "video" and expected_size < 512 * 1024 and hasattr(et, "get_metadata"):
+        try:
+            vmeta = et.get_metadata([str(src_path)])
+            raw_dur = vmeta[0].get("QuickTime:Duration") or vmeta[0].get("Composite:Duration") or vmeta[0].get("TrackDuration") if vmeta else None
+            if raw_dur is not None:
+                dur_val = float(raw_dur)
+                if 0.0 <= dur_val < 0.30:
+                    raise ValueError(
+                        f"Standalone video duration {dur_val:.2f}s < 0.30s (Google Photos refuses to back up sub-300ms clips)"
+                    )
+        except ValueError:
+            raise
+        except Exception:
+            pass
     try:
         shutil.copy2(src_path, tmp_stage)
         os.utime(tmp_stage, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
