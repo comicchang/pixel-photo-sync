@@ -2239,6 +2239,119 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             db.close()
 
+    def test_mediastore_batch_sha256_and_batch_push_single_jvm(self) -> None:
+        """Performance: multiple User 10 files use single-JVM MediaStoreIO batch-write & batch-sha256."""
+        from app.adb_ctrl import sha256_file
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+
+            f1 = root / "a.heic"
+            f2 = root / "b.jpg"
+            f1.write_bytes(b"hello-heic-1")
+            f2.write_bytes(b"hello-jpg-2")
+            sha1 = sha256_file(f1)
+            sha2 = sha256_file(f2)
+
+            stdin_calls: list[tuple[str, str]] = []
+
+            def fake_stdin(serial, shell_cmd, stdin_text, timeout=30, redact_on_error=False):
+                stdin_calls.append((shell_cmd, stdin_text))
+                if "batch-write" in shell_cmd:
+                    return 0, f"OK\ta.heic\t{f1.stat().st_size}\tcontent://media/external/images/media/101\nOK\tb.jpg\t{f2.stat().st_size}\tcontent://media/external/images/media/102\n", ""
+                if "batch-fix-dates" in shell_cmd:
+                    return 0, "OK\ta.heic\nOK\tb.jpg\n", ""
+                if "batch-sha256" in shell_cmd:
+                    return 0, f"OK\ta.heic\t{sha1}\nOK\tb.jpg\t{sha2}\n", ""
+                return 0, "", ""
+
+            fake_run_res = type("R", (), {"returncode": 0, "stdout": "2 files pushed", "stderr": ""})()
+            with patch.object(adb, "_ensure_mediastore_helper"), \
+                 patch.object(adb, "_shell", return_value=(0, "", "")), \
+                 patch.object(adb, "_run", return_value=fake_run_res), \
+                 patch.object(adb, "_shell_stdin", side_effect=fake_stdin), \
+                 patch.object(adb, "_mediastore_list_published_map", return_value={
+                     "a.heic": ("content://media/external/images/media", "101"),
+                     "b.jpg": ("content://media/external/images/media", "102"),
+                 }), \
+                 patch("time.sleep"):
+                ok_names, fail_map = adb.push_files_batch("S1", acc.device_sync_dir, [(f1, "a.heic"), (f2, "b.jpg")], android_user_id=10, account_label="bob")
+                mismatched = adb.verify_pushed_hashes("S1", acc.device_sync_dir, {"a.heic": sha1, "b.jpg": sha2}, android_user_id=10)
+
+            self.assertEqual(ok_names, ["a.heic", "b.jpg"])
+            self.assertEqual(fail_map, {})
+            self.assertEqual(mismatched, [])
+            ops = [cmd for cmd, _ in stdin_calls]
+            self.assertTrue(any("batch-write 10" in c for c in ops))
+            self.assertTrue(any("batch-fix-dates 10" in c for c in ops))
+            self.assertTrue(any("batch-sha256 10" in c for c in ops))
+
+    def test_camera_fallback_isolates_unbacked_up_day_group_and_deletes_backed_up(self) -> None:
+        """Regression: 1 unbacked-up day group (e.g. 0.10s MOV) must NOT block deleting subsequent backed-up day groups."""
+        import xml.etree.ElementTree as ET
+        pkg = "com.google.android.apps.photos"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb", google_email="bob@example.com")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+
+            xml_home = ET.fromstring(f'<hierarchy><node package="{pkg}" resource-id="{pkg}:id/tab_collections" text="合集" clickable="true" bounds="[500,2100][800,2300]"/></hierarchy>')
+            xml_col = ET.fromstring(f'<hierarchy><node package="{pkg}" text="相机" clickable="true" bounds="[100,1500][400,1800]"/></hierarchy>')
+            xml_two_groups = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/local_folders_standard_title" text="相机" bounds="[100,100][400,200]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/end_checkmark" bounds="[1300,400][1400,500]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/end_checkmark" bounds="[1300,800][1400,900]"/>'
+                f'</hierarchy>'
+            )
+            xml_sel = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/action_mode_close_button" clickable="true" bounds="[20,100][140,220]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/actionbar_overflow" clickable="true" bounds="[1320,100][1430,220]"/>'
+                f'</hierarchy>'
+            )
+            xml_ov = ET.fromstring(f'<hierarchy><node package="{pkg}" resource-id="{pkg}:id/title" text="从设备中删除" clickable="true" bounds="[800,180][1360,260]"/></hierarchy>')
+            xml_unbacked_dlg = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/message" text="部分内容尚未备份。要从设备中永久删除吗？" bounds="[100,1000][1300,1200]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/delete_confirmation_button" text="从设备中删除" clickable="true" bounds="[800,1300][1200,1450]"/>'
+                f'</hierarchy>'
+            )
+            xml_safe_dlg = ET.fromstring(
+                f'<hierarchy>'
+                f'<node package="{pkg}" text="从设备中删除？这些照片会保留在您的 Google 账号中" bounds="[100,1000][1300,1200]"/>'
+                f'<node package="{pkg}" resource-id="{pkg}:id/delete_confirmation_button" text="从设备中删除" clickable="true" bounds="[800,1300][1200,1450]"/>'
+                f'</hierarchy>'
+            )
+            xml_empty = ET.fromstring(f'<hierarchy><node package="{pkg}" resource-id="{pkg}:id/local_folders_standard_title" text="相机" bounds="[100,100][400,200]"/></hierarchy>')
+
+            taps: list[str] = []
+
+            def rec_shell(serial, cmd, timeout=30, redact_on_error=False):
+                if cmd.startswith("input "):
+                    taps.append(cmd)
+                return 0, "", ""
+
+            dumps = iter([
+                xml_home, xml_col, xml_two_groups,
+                xml_two_groups, xml_sel, xml_ov, xml_unbacked_dlg, xml_sel,
+                xml_two_groups, xml_sel, xml_ov, xml_unbacked_dlg, xml_sel,
+                xml_two_groups, xml_sel, xml_ov, xml_safe_dlg, xml_empty,
+                xml_empty,
+            ])
+            with patch.object(adb, "get_current_user", return_value=10), \
+                 patch.object(adb, "_get_screen_size", return_value=(1440, 2560)), \
+                 patch.object(adb, "_shell", side_effect=rec_shell), \
+                 patch.object(adb, "_dump_ui_xml", side_effect=lambda *a, **k: next(dumps)), \
+                 patch("time.sleep"):
+                res = adb._native_delete_from_device_in_camera("S1", acc, root / "ui.xml", expected_fg_uid=10)
+            self.assertEqual(res["outcome"], "freed_ok")
+            self.assertEqual(taps.count("input tap 1000 1375"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

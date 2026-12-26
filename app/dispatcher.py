@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -337,77 +339,15 @@ class Dispatcher:
         acc.staging_dir.mkdir(parents=True, exist_ok=True)
         log.info("[%s] Preparing batch %s with %d candidate item(s)...", acc.name, batch_id, len(items))
 
-        staged_count = 0
-        staged_bytes = 0
-        failed_count = 0
-
-        with exiftool.ExifToolHelper() as et:
-            for row in items:
-                if not self.running:
-                    break
-                out_name = ""
-                tmp_path_str = ""
-                try:
-                    # Two-phase publish: stage into hidden `.*.tmp`, commit DB FIRST,
-                    # then atomically os.replace into final visible filename (eliminates crash-orphan deadlock!).
-                    out_name, out_size, stage_meta = stage_item(
-                        et=et,
-                        source_root=acc.source_root,
-                        work_dir=self.cfg.work_dir,
-                        staging_dir=acc.staging_dir,
-                        item_type=row["item_type"],
-                        rel_path=row["rel_path"],
-                        paired_video_rel=row["paired_video_rel"],
-                        defer_publish=True,
-                    )
-                    tmp_path_str = str(stage_meta.get("tmp_path") or "")
-                    self.db.mark_item_staged(row["id"], batch_id, out_name, out_size)
-                    if tmp_path_str:
-                        os.replace(tmp_path_str, acc.staging_dir / out_name)
-                        tmp_path_str = ""
-                    staged_count += 1
-                    staged_bytes += out_size
-                    if staged_bytes >= max_bytes:
-                        break
-                except BatchNotActiveError as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    log.warning("[%s] Batch %s abandoned/closed concurrently during prepare (%s); stopping cleanly.", acc.name, batch_id, exc)
-                    return None
-                except FileNotFoundError as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    if not _is_source_mounted(acc):
-                        log.error("[%s] NFS mount dropped mid-prepare (%s); aborting remaining items without marking missing!", acc.name, exc)
-                        self.notifier.send(
-                            f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] NFS 打包中途断挂</b>：<code>{esc(str(exc)[:180])}</code>，已中止本批避免误标缺失。",
-                            dedup_key=f"source_unmounted_{acc.name}",
-                            cooldown_sec=1800,
-                        )
-                        break
-                    failed_count += 1
-                    log.warning("[%s] Source missing for %s: %s", acc.name, row["rel_path"], exc)
-                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), missing=True, batch_id=batch_id)
-                except OSError as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    if not _is_source_mounted(acc):
-                        log.error("[%s] NFS I/O error while mount unhealthy (%s); aborting without marking failed!", acc.name, exc)
-                        self.notifier.send(
-                            f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] NFS 读取异常</b>：<code>{esc(str(exc)[:180])}</code>，已中止本批避免误标失败。",
-                            dedup_key=f"source_unmounted_{acc.name}",
-                            cooldown_sec=1800,
-                        )
-                        break
-                    failed_count += 1
-                    log.error("[%s] Failed staging %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc)
-                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), batch_id=batch_id)
-                except Exception as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    failed_count += 1
-                    log.error("[%s] Failed staging %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc)
-                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), batch_id=batch_id)
+        staged_count, staged_bytes, failed_count, batch_closed = self._stage_rows_into_batch(
+            acc=acc,
+            batch_id=batch_id,
+            items=items,
+            max_bytes=max_bytes,
+            is_refill=False,
+        )
+        if batch_closed:
+            return None
 
         if staged_count == 0:
             try:
@@ -454,6 +394,184 @@ class Dispatcher:
             failed_count,
         )
         return batch_id if self.running else None
+
+    def _stage_rows_into_batch(
+        self,
+        acc: AccountProfile,
+        batch_id: str,
+        items: list[object],
+        max_bytes: int,
+        is_refill: bool = False,
+    ) -> tuple[int, int, int, bool]:
+        """
+        Stage candidate items into hidden `.*.tmp` files using bounded parallel workers (thread-local ExifToolHelper),
+        then commit SQLite `mark_item_staged` + atomic `os.replace` strictly on the main thread in deterministic order.
+        Returns (staged_count, staged_bytes, failed_count, batch_closed_externally).
+        """
+        staged_count = 0
+        staged_bytes = 0
+        failed_count = 0
+        workers = max(1, min(int(getattr(self.cfg, "stage_workers", 1) or 1), len(items)))
+
+        def _commit_one(row: object, res_tuple: tuple[str, int, dict] | None, exc_obj: Exception | None) -> str:
+            """Returns 'ok' | 'stop_budget' | 'stop_unmounted' | 'closed'."""
+            nonlocal staged_count, staged_bytes, failed_count
+            tmp_path_str = ""
+            if exc_obj is not None:
+                if isinstance(exc_obj, FileNotFoundError):
+                    if not _is_source_mounted(acc):
+                        log.error("[%s] Source mount dropped mid-stage (%s); aborting remaining items!", acc.name, exc_obj)
+                        if not is_refill:
+                            self.notifier.send(
+                                f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 源目录打包中途断挂</b>：<code>{esc(str(exc_obj)[:180])}</code>，已中止本批避免误标缺失。",
+                                dedup_key=f"source_unmounted_{acc.name}",
+                                cooldown_sec=1800,
+                            )
+                        return "stop_unmounted"
+                    failed_count += 1
+                    log.warning("[%s] Source missing for %s: %s", acc.name, row["rel_path"], exc_obj)
+                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc_obj), self.cfg), missing=True, batch_id=batch_id)
+                    return "ok"
+                if isinstance(exc_obj, OSError) and not _is_source_mounted(acc):
+                    log.error("[%s] Source I/O error while mount unhealthy (%s); aborting!", acc.name, exc_obj)
+                    if not is_refill:
+                        self.notifier.send(
+                            f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 源目录读取异常</b>：<code>{esc(str(exc_obj)[:180])}</code>，已中止本批避免误标失败。",
+                            dedup_key=f"source_unmounted_{acc.name}",
+                            cooldown_sec=1800,
+                        )
+                    return "stop_unmounted"
+                failed_count += 1
+                log.error("[%s] Failed staging %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc_obj)
+                self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc_obj), self.cfg), batch_id=batch_id)
+                return "ok"
+
+            assert res_tuple is not None
+            out_name, out_size, stage_meta = res_tuple
+            tmp_path_str = str(stage_meta.get("tmp_path") or "")
+            try:
+                self.db.mark_item_staged(row["id"], batch_id, out_name, out_size)
+                if tmp_path_str:
+                    os.replace(tmp_path_str, acc.staging_dir / out_name)
+                    tmp_path_str = ""
+                staged_count += 1
+                staged_bytes += out_size
+                if staged_bytes >= max_bytes:
+                    return "stop_budget"
+                return "ok"
+            except BatchNotActiveError as exc:
+                if tmp_path_str:
+                    Path(tmp_path_str).unlink(missing_ok=True)
+                log.warning("[%s] Batch %s abandoned/closed concurrently during stage (%s); stopping cleanly.", acc.name, batch_id, exc)
+                return "closed"
+            except Exception as exc:
+                if tmp_path_str:
+                    Path(tmp_path_str).unlink(missing_ok=True)
+                failed_count += 1
+                log.error("[%s] Failed committing staged %s: %s", acc.name, row["rel_path"], exc)
+                self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), batch_id=batch_id)
+                return "ok"
+
+        if workers <= 1:
+            with exiftool.ExifToolHelper() as et:
+                for row in items:
+                    if not self.running:
+                        break
+                    res_t = None
+                    exc_o = None
+                    try:
+                        res_t = stage_item(
+                            et=et,
+                            source_root=acc.source_root,
+                            work_dir=self.cfg.work_dir,
+                            staging_dir=acc.staging_dir,
+                            item_type=row["item_type"],
+                            rel_path=row["rel_path"],
+                            paired_video_rel=row["paired_video_rel"],
+                            defer_publish=True,
+                        )
+                    except Exception as exc:
+                        exc_o = exc
+                    action = _commit_one(row, res_t, exc_o)
+                    if action == "closed":
+                        return staged_count, staged_bytes, failed_count, True
+                    if action in ("stop_budget", "stop_unmounted"):
+                        break
+            return staged_count, staged_bytes, failed_count, False
+
+        tls = threading.local()
+        et_pool: list[object] = []
+        et_lock = threading.Lock()
+
+        def _get_thread_et():
+            et = getattr(tls, "et", None)
+            if et is None:
+                et = exiftool.ExifToolHelper()
+                if hasattr(et, "__enter__"):
+                    et.__enter__()
+                tls.et = et
+                with et_lock:
+                    et_pool.append(et)
+            return et
+
+        def _stage_one(row: object) -> tuple[object, tuple[str, int, dict] | None, Exception | None]:
+            try:
+                et = _get_thread_et()
+                res_t = stage_item(
+                    et=et,
+                    source_root=acc.source_root,
+                    work_dir=self.cfg.work_dir,
+                    staging_dir=acc.staging_dir,
+                    item_type=row["item_type"],
+                    rel_path=row["rel_path"],
+                    paired_video_rel=row["paired_video_rel"],
+                    defer_publish=True,
+                )
+                return row, res_t, None
+            except Exception as exc:
+                return row, None, exc
+
+        wave_size = max(workers * 4, 8)
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx in range(0, len(items), wave_size):
+                    if not self.running:
+                        break
+                    wave = items[idx : idx + wave_size]
+                    futures = [pool.submit(_stage_one, r) for r in wave]
+                    stop_outer = False
+                    for f_i, fut in enumerate(futures):
+                        row, res_t, exc_o = fut.result()
+                        if stop_outer:
+                            if res_t is not None:
+                                tp = str(res_t[2].get("tmp_path") or "")
+                                if tp:
+                                    Path(tp).unlink(missing_ok=True)
+                            continue
+                        action = _commit_one(row, res_t, exc_o)
+                        if action == "closed":
+                            # Drain & clean remaining temp files in this wave
+                            for rem_fut in futures[f_i + 1 :]:
+                                _, rem_res, _ = rem_fut.result()
+                                if rem_res is not None:
+                                    tp = str(rem_res[2].get("tmp_path") or "")
+                                    if tp:
+                                        Path(tp).unlink(missing_ok=True)
+                            return staged_count, staged_bytes, failed_count, True
+                        if action in ("stop_budget", "stop_unmounted"):
+                            stop_outer = True
+                    if stop_outer:
+                        break
+        finally:
+            for et in et_pool:
+                try:
+                    if hasattr(et, "__exit__"):
+                        et.__exit__(None, None, None)
+                    elif hasattr(et, "terminate"):
+                        et.terminate()
+                except Exception:
+                    pass
+        return staged_count, staged_bytes, failed_count, False
 
     def _handle_profile_error(self, acc: AccountProfile, reason: str) -> None:
         if "pin_rejected" in reason:
@@ -808,6 +926,7 @@ class Dispatcher:
             return
         pushed_names: list[str] = []
         expected_hashes: dict[str, str] = {}
+        to_push: list[tuple[object, Path, str]] = []
 
         for row in items:
             if not self.running:
@@ -819,7 +938,59 @@ class Dispatcher:
             if not local_file.exists():
                 self.db.mark_item_failed(row["id"], f"Staged file missing before push: {out_name}", batch_id=batch_id)
                 continue
-            if out_name not in existing_on_device:
+            if out_name in existing_on_device:
+                pushed_names.append(out_name)
+                expected_hashes[out_name] = sha256_file(local_file)
+            else:
+                to_push.append((row, local_file, out_name))
+
+        use_batch_push = len(to_push) > 1 and ("push_file" not in self.adb.__dict__)
+        if use_batch_push:
+            try:
+                ok_names, fail_map = self.adb.push_files_batch(
+                    serial,
+                    acc.device_sync_dir,
+                    [(lp, nm) for _, lp, nm in to_push],
+                    android_user_id=acc.android_user_id,
+                    chunk_files=int(getattr(self.cfg, "push_chunk_files", 25) or 25),
+                    account_label=acc.name,
+                )
+            except Exception as exc:
+                ok_names, fail_map = [], {to_push[0][2]: str(exc)}
+            if fail_map:
+                first_name, first_err = next(iter(fail_map.items()))
+                fails = self._push_fail_streak.get(batch_id, 0) + 1
+                self._push_fail_streak[batch_id] = fails
+                log.error(
+                    "[%s] Batch push error (%d failed, first=%s, streak=%d): %s",
+                    acc.name,
+                    len(fail_map),
+                    first_name,
+                    fails,
+                    first_err,
+                )
+                if fails >= 5:
+                    if is_refill:
+                        log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
+                        self._push_fail_streak.pop(batch_id, None)
+                    else:
+                        self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {first_err[:120]}", self.cfg))
+                    self.notifier.send(
+                        f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] ADB 推送连续失败</b>\n"
+                        f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(first_name)}</code> 连续失败 {fails} 次：<code>{esc(first_err[:180])}</code>。",
+                        dedup_key=f"push_stuck_{batch_id}",
+                        cooldown_sec=3600,
+                    )
+                return
+            ok_set = set(ok_names)
+            for _, local_file, out_name in to_push:
+                if out_name in ok_set:
+                    pushed_names.append(out_name)
+                    expected_hashes[out_name] = sha256_file(local_file)
+        else:
+            for _, local_file, out_name in to_push:
+                if not self.running:
+                    return
                 try:
                     self.adb.push_file(
                         serial,
@@ -845,8 +1016,8 @@ class Dispatcher:
                             cooldown_sec=3600,
                         )
                     return
-            pushed_names.append(out_name)
-            expected_hashes[out_name] = sha256_file(local_file)
+                pushed_names.append(out_name)
+                expected_hashes[out_name] = sha256_file(local_file)
 
         if not pushed_names:
             if is_refill:
@@ -1038,52 +1209,14 @@ class Dispatcher:
             info.free_mb,
         )
 
-        staged_count = 0
-        staged_bytes = 0
-        with exiftool.ExifToolHelper() as et:
-            for row in items:
-                if not self.running:
-                    break
-                tmp_path_str = ""
-                try:
-                    out_name, out_size, stage_meta = stage_item(
-                        et=et,
-                        source_root=acc.source_root,
-                        work_dir=self.cfg.work_dir,
-                        staging_dir=acc.staging_dir,
-                        item_type=row["item_type"],
-                        rel_path=row["rel_path"],
-                        paired_video_rel=row["paired_video_rel"],
-                        defer_publish=True,
-                    )
-                    tmp_path_str = str(stage_meta.get("tmp_path") or "")
-                    self.db.mark_item_staged(row["id"], batch_id, out_name, out_size)
-                    if tmp_path_str:
-                        os.replace(tmp_path_str, acc.staging_dir / out_name)
-                        tmp_path_str = ""
-                    staged_count += 1
-                    staged_bytes += out_size
-                    if staged_bytes >= pool_deficit_bytes:
-                        break
-                except BatchNotActiveError as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    log.warning("[%s] Pool %s closed externally during refill (%s).", acc.name, batch_id, exc)
-                    return False
-                except FileNotFoundError as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    if not _is_source_mounted(acc):
-                        log.error("[%s] Source unmounted mid-refill (%s); aborting refill!", acc.name, exc)
-                        break
-                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), missing=True, batch_id=batch_id)
-                except Exception as exc:
-                    if tmp_path_str:
-                        Path(tmp_path_str).unlink(missing_ok=True)
-                    log.error("[%s] Failed staging refill item %s: %s", acc.name, row["rel_path"], exc)
-                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc), self.cfg), batch_id=batch_id)
-
-        if staged_count == 0:
+        staged_count, _, _, batch_closed = self._stage_rows_into_batch(
+            acc=acc,
+            batch_id=batch_id,
+            items=items,
+            max_bytes=pool_deficit_bytes,
+            is_refill=True,
+        )
+        if batch_closed or staged_count == 0:
             return False
 
         self._push_batch_via_adb(serial, acc, batch_row, is_refill=True)

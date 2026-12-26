@@ -74,6 +74,8 @@ class Config:
     api_port: int = 8765
     api_token: str = ""
     api_lan_only: bool = True
+    stage_workers: int = 3
+    push_chunk_files: int = 25
 
     def get_account(self, name: str) -> AccountProfile:
         for acc in self.accounts:
@@ -227,4 +229,6 @@ class Config:
             api_port=int(os.getenv("API_PORT", "8765")),
             api_token=os.getenv("API_TOKEN", "").strip(),
             api_lan_only=_env_bool("API_LAN_ONLY", True),
+            stage_workers=max(1, min(6, int(os.getenv("STAGE_WORKERS", "3")))),
+            push_chunk_files=max(1, min(100, int(os.getenv("PUSH_CHUNK_FILES", "25")))),
         )
