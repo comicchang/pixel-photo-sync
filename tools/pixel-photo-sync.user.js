@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.2.0
-// @description  极简同步与清理助手：① 一键扫描同步（自动识别多账号 /u/N/、更新跳过、实时算出待清理与可洗配额项）→ ② 清理重复/旧静态图或一键「洗配额」（移旧占空间副本入 60 天回收站并自动排 Pixel 重传免空间原画质，全程免拷文件）。
+// @version      2.3.0
+// @description  支持断点续扫 + 本地详情缓存增量提速 + 免重扫自动加载缓存计划：① 打开即用群晖缓存计划（零等待）或增量/断点续扫 → ② 清理重复/旧静态图或一键「洗配额」（移旧入 60 天回收站并自动同步修剪清单与排 Pixel 重传）。
 // @author       pixel-photo-sync
 // @license      LicenseRef-MITNC-1.0
 // @homepageURL  https://github.com/comicchang/pixel-photo-sync
@@ -34,7 +34,118 @@
   const KEY_API_URL = "pixel_sync_api_url_v2";
   const KEY_API_TOKEN = "pixel_sync_api_token_v2";
   const KEY_LAST_TRASHED_PREFIX = "pixel_sync_last_trashed_v2_";
+  const IDB_NAME = "pixel_photo_sync_cache_v1";
+  const IDB_STORE_ENRICH = "enriched_meta";
+  const IDB_STORE_CKPT = "scan_checkpoints";
+  const CHECKPOINT_MAX_AGE_MS = 24 * 3600 * 1000;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function openCacheDb() {
+    return new Promise((resolve) => {
+      try {
+        if (typeof indexedDB === "undefined") {
+          resolve(null);
+          return;
+        }
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE_ENRICH)) {
+            db.createObjectStore(IDB_STORE_ENRICH);
+          }
+          if (!db.objectStoreNames.contains(IDB_STORE_CKPT)) {
+            db.createObjectStore(IDB_STORE_CKPT);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbGet(storeName, key) {
+    const db = await openCacheDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, "readonly");
+        const req = tx.objectStore(storeName).get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbPut(storeName, key, val) {
+    const db = await openCacheDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).put(val, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
+  async function idbDelete(storeName, key) {
+    const db = await openCacheDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
+  async function loadEnrichCacheMap(email) {
+    const raw = await idbGet(IDB_STORE_ENRICH, String(email || "").toLowerCase());
+    if (!raw || typeof raw !== "object" || !raw.entries || typeof raw.entries !== "object") {
+      return {};
+    }
+    return raw.entries;
+  }
+
+  async function saveEnrichCacheMap(email, entries) {
+    await idbPut(IDB_STORE_ENRICH, String(email || "").toLowerCase(), {
+      updatedAt: Date.now(),
+      entries,
+    });
+  }
+
+  async function loadScanCheckpoint(email) {
+    const ckpt = await idbGet(IDB_STORE_CKPT, String(email || "").toLowerCase());
+    if (!ckpt || typeof ckpt !== "object") return null;
+    if (!ckpt.updatedAt || Date.now() - ckpt.updatedAt > CHECKPOINT_MAX_AGE_MS) {
+      await idbDelete(IDB_STORE_CKPT, String(email || "").toLowerCase());
+      return null;
+    }
+    if (!Array.isArray(ckpt.items)) return null;
+    return ckpt;
+  }
+
+  async function saveScanCheckpoint(email, ckpt) {
+    await idbPut(IDB_STORE_CKPT, String(email || "").toLowerCase(), {
+      ...ckpt,
+      updatedAt: Date.now(),
+    });
+  }
+
+  async function clearScanCheckpoint(email) {
+    await idbDelete(IDB_STORE_CKPT, String(email || "").toLowerCase());
+  }
 
   async function gmGet(key, fallback = "") {
     try {
@@ -265,7 +376,7 @@
     };
   }
 
-  async function extractCloudInventory(accountLabel, onProgress, shouldAbort) {
+  async function extractCloudInventory(accountLabel, onProgress, shouldAbort, opts = {}) {
     if (!isMainLibraryRoot()) {
       throw new Error(`请先点黄色按钮回到主图库首页 (${getUserPrefix() || ""}/) 再扫描。`);
     }
@@ -274,14 +385,51 @@
     const cleanAccount = String(accountLabel || "").trim();
     if (!/^[A-Za-z0-9_-]+$/.test(cleanAccount)) throw new Error("当前邮箱未匹配到本地账号。");
 
+    const forceFull = Boolean(opts.forceFull);
+    const resumeCkpt = !forceFull && opts.resumeCheckpoint ? opts.resumeCheckpoint : null;
+    const enrichCache = forceFull ? {} : await loadEnrichCacheMap(signedInEmail);
+
     const itemsByKey = new Map();
     const seenPageIds = new Set();
     let pageId = null;
     let pageNum = 0;
+    let indexDone = false;
 
-    onProgress(5, `正在扫描云端图库 (${cleanAccount})...`);
-    while (true) {
-      if (shouldAbort()) throw new Error("已取消扫描。");
+    if (resumeCkpt && resumeCkpt.account === cleanAccount) {
+      for (const it of resumeCkpt.items || []) {
+        if (it && it.mediaKey) itemsByKey.set(it.mediaKey, it);
+      }
+      for (const pid of resumeCkpt.seenPageIds || []) seenPageIds.add(pid);
+      pageId = resumeCkpt.pageId || null;
+      pageNum = Number(resumeCkpt.pageNum || 0);
+      indexDone = Boolean(resumeCkpt.indexDone);
+      onProgress(
+        indexDone ? 45 : Math.min(42, 5 + Math.floor(pageNum * 0.6)),
+        `▶️ 已从断点恢复（已有 ${itemsByKey.size} 条，第 ${pageNum} 页）...`
+      );
+    } else {
+      onProgress(5, `正在扫描云端图库 (${cleanAccount})...`);
+    }
+
+    const persistCkpt = async () => {
+      await saveScanCheckpoint(signedInEmail, {
+        account: cleanAccount,
+        email: signedInEmail,
+        pageId,
+        pageNum,
+        indexDone,
+        seenPageIds: Array.from(seenPageIds),
+        items: Array.from(itemsByKey.values()),
+      });
+    };
+
+    while (!indexDone) {
+      if (shouldAbort()) {
+        await persistCkpt();
+        const err = new Error(`已暂停扫描（已保存断点：${itemsByKey.size} 条，下次可直接继续）。`);
+        err.isPausedCheckpoint = true;
+        throw err;
+      }
       pageNum += 1;
       const data = await photosRpc("lcxiM", [pageId, null, 500, null, 1, 3], 1, 2000);
       if (!Array.isArray(data)) throw new Error(`第 ${pageNum} 页返回异常。`);
@@ -314,33 +462,79 @@
           isOwned,
         });
       }
-      onProgress(Math.min(42, 5 + Math.floor(pageNum * 0.6)), `索引扫描：已发现 ${itemsByKey.size} 条...`);
+      onProgress(Math.min(42, 5 + Math.floor(pageNum * 0.6)), `索引扫描：已发现 ${itemsByKey.size} 条（第 ${pageNum} 页）...`);
       const nextPage = data[1] || null;
       if (list.length === 0 && nextPage) throw new Error("扫描结果异常中断，拒绝截断。");
-      if (!nextPage) break;
+      if (!nextPage) {
+        indexDone = true;
+        pageId = null;
+        await persistCkpt();
+        break;
+      }
       if (seenPageIds.has(nextPage)) throw new Error("检测到重复分页，已中止。");
       seenPageIds.add(nextPage);
       pageId = nextPage;
-      await sleep(250);
+      if (pageNum % 5 === 0) {
+        await persistCkpt();
+      }
+      await sleep(80);
     }
 
+    // Apply local IndexedDB detail cache first -> only fetch EWgK9e for brand-new/uncached items!
     const allKeys = Array.from(itemsByKey.keys());
+    const uncachedKeys = [];
+    let cacheHits = 0;
+    let enrichedCount = 0;
+    for (const k of allKeys) {
+      const target = itemsByKey.get(k);
+      if (target.fileName != null && target.size != null) {
+        enrichedCount += 1;
+        continue;
+      }
+      const cached = enrichCache[k];
+      if (!forceFull && cached && typeof cached.fileName === "string" && typeof cached.size === "number") {
+        target.fileName = cached.fileName;
+        target.size = cached.size;
+        target.takesUpSpace = cached.takesUpSpace ?? null;
+        target.spaceTaken = cached.spaceTaken ?? null;
+        target.isOriginalQuality = cached.isOriginalQuality ?? null;
+        cacheHits += 1;
+        enrichedCount += 1;
+      } else {
+        uncachedKeys.push(k);
+      }
+    }
+
+    onProgress(
+      45,
+      uncachedKeys.length === 0
+        ? `⚡ 详情全部命中本地缓存 (${cacheHits}/${allKeys.length})，跳过拉取！`
+        : `⚡ 命中本地缓存 ${cacheHits} 条，仅拉取新增 ${uncachedKeys.length} 条详情...`
+    );
+
     const BATCH = 2000;
     const emptyFlags = [
       null, null, null, null, null, null, null, null, null, null, null, null,
       null, null, null, null, null, null, null, null, null, null, null, null,
       [], null, null, null, null, null, null, null, null, null, null, [],
     ];
-    let enrichedCount = 0;
-    for (let i = 0; i < allKeys.length; i += BATCH) {
-      if (shouldAbort()) throw new Error("已取消扫描。");
-      const chunk = allKeys.slice(i, i + BATCH);
+    let cacheDirty = false;
+    for (let i = 0; i < uncachedKeys.length; i += BATCH) {
+      if (shouldAbort()) {
+        if (cacheDirty) await saveEnrichCacheMap(signedInEmail, enrichCache);
+        await persistCkpt();
+        const err = new Error(`已暂停扫描（已保存断点：${enrichedCount}/${allKeys.length} 条，下次可直接继续）。`);
+        err.isPausedCheckpoint = true;
+        throw err;
+      }
+      const chunk = uncachedKeys.slice(i, i + BATCH);
       const req = [[[chunk.map((k) => [k])], [emptyFlags]]];
       const resp = await photosRpc("EWgK9e", req, 1, 2000);
       const details = resp?.[0]?.[1];
       if (!Array.isArray(details)) throw new Error("详情补齐返回异常，拒绝提交残缺清单。");
       for (const d of details) {
-        const target = itemsByKey.get(d?.[0]);
+        const mk = d?.[0];
+        const target = itemsByKey.get(mk);
         const meta = d?.[1];
         if (!target || !Array.isArray(meta)) continue;
         const quotaTail = meta?.at?.(-1);
@@ -351,16 +545,48 @@
         target.takesUpSpace = quotaTail?.[0] == null ? null : quotaTail[0] === 1;
         target.spaceTaken = quotaTail?.[1] ?? null;
         target.isOriginalQuality = quotaTail?.[2] === 2 ? true : quotaTail?.[2] === 1 ? false : null;
-        if (fileName !== null && sizeVal !== null) enrichedCount += 1;
+        if (fileName !== null && sizeVal !== null) {
+          enrichedCount += 1;
+          enrichCache[mk] = {
+            fileName,
+            size: sizeVal,
+            takesUpSpace: target.takesUpSpace,
+            spaceTaken: target.spaceTaken,
+            isOriginalQuality: target.isOriginalQuality,
+          };
+          cacheDirty = true;
+        }
       }
-      const done = Math.min(i + BATCH, allKeys.length);
-      onProgress(45 + Math.round((done / Math.max(1, allKeys.length)) * 42), `读取详情：${done} / ${allKeys.length}...`);
-      await sleep(350);
+      const done = Math.min(i + BATCH, uncachedKeys.length);
+      onProgress(
+        45 + Math.round((done / Math.max(1, uncachedKeys.length)) * 42),
+        `增量拉取详情：${done} / ${uncachedKeys.length}（缓存命中 ${cacheHits}）...`
+      );
+      await saveEnrichCacheMap(signedInEmail, enrichCache);
+      await persistCkpt();
+      cacheDirty = false;
+      if (i + BATCH < uncachedKeys.length) await sleep(150);
     }
 
     if (allKeys.length > 0 && enrichedCount < allKeys.length * 0.95) {
       throw new Error(`详情补齐率偏低 (${enrichedCount}/${allKeys.length})，已中止防误判。`);
     }
+
+    // Prune deleted mediaKeys from local enrichCache so browser cache stays lean over time
+    if (allKeys.length > 0) {
+      const liveSet = new Set(allKeys);
+      let pruned = 0;
+      for (const cachedKey of Object.keys(enrichCache)) {
+        if (!liveSet.has(cachedKey)) {
+          delete enrichCache[cachedKey];
+          pruned += 1;
+        }
+      }
+      if (pruned > 0 || cacheDirty) {
+        await saveEnrichCacheMap(signedInEmail, enrichCache);
+      }
+    }
+    await clearScanCheckpoint(signedInEmail);
 
     return {
       account: cleanAccount,
@@ -369,6 +595,8 @@
       exported_at: new Date().toISOString(),
       total: itemsByKey.size,
       enriched: enrichedCount,
+      cache_hits: cacheHits,
+      fetched_new: uncachedKeys.length,
       items: Array.from(itemsByKey.values()),
     };
   }
@@ -627,8 +855,11 @@
       window.location.href = `${getUserPrefix() || ""}/`;
     });
 
-    // === MAIN BUTTON 1: One-click Scan + Auto-Skip + Refresh Cleanup Count ===
-    const scanSyncBtn = mkBtn("① 一键扫描同步（更新跳过 + 查待清理）", "#1a73e8");
+    // === MAIN BUTTON 1: One-click Incremental / Resumable Scan ===
+    const scanSyncBtn = mkBtn("① 增量扫描同步（缓存提速 + 支持断点续扫）", "#1a73e8");
+    const discardCkptLink = mkLinkBtn("清除断点，从头重扫", "#9aa0a6");
+    discardCkptLink.style.display = "none";
+    discardCkptLink.style.marginBottom = "6px";
 
     const resultCard = document.createElement("div");
     Object.assign(resultCard.style, {
@@ -701,7 +932,7 @@
     Object.assign(barFill.style, { width: "0%", height: "100%", background: "#8ab4f8", transition: "width 0.2s ease" });
     barBg.appendChild(barFill);
 
-    const abortBtn = mkBtn("停止当前任务", "#ea8600");
+    const abortBtn = mkBtn("⏸️ 暂停并保存断点", "#ea8600");
     abortBtn.style.display = "none";
 
     const logBox = document.createElement("div");
@@ -734,18 +965,20 @@
     skipQuotaChk.type = "checkbox";
     skipQuotaLabel.append(skipQuotaChk, document.createTextNode("同时跳过「占空间」旧照（默认不勾：保留经 Pixel 洗白）"));
 
-    const cachedPlanBtn = mkBtn("读取群晖上次缓存的清理计划（不重扫）", "#3c4043");
+    const cachedPlanBtn = mkBtn("重新读取群晖缓存计划（零扫描）", "#3c4043");
     cachedPlanBtn.style.fontSize = "12px";
+    const forceFullBtn = mkBtn("强制全量重扫（清空本地详情缓存）", "#5f3b3b");
+    forceFullBtn.style.fontSize = "12px";
     const dlOnlyBtn = mkBtn("仅下载本地 .json 备份", "#3c4043");
     dlOnlyBtn.style.fontSize = "12px";
     const fileInput = document.createElement("input");
     fileInput.type = "file";
     fileInput.accept = ".json,application/json";
     Object.assign(fileInput.style, { width: "100%", marginTop: "4px", color: "#bdc1c6", fontSize: "11.5px" });
-    advBody.append(skipQuotaLabel, cachedPlanBtn, dlOnlyBtn, fileInput);
+    advBody.append(skipQuotaLabel, cachedPlanBtn, forceFullBtn, dlOnlyBtn, fileInput);
     advDetails.append(advSummary, advBody);
 
-    panel.append(header, settingsBox, statusCard, jumpBtn, scanSyncBtn, resultCard, cleanupArea, reclaimArea, undoBtn, barBg, abortBtn, logBox, advDetails);
+    panel.append(header, settingsBox, statusCard, jumpBtn, scanSyncBtn, discardCkptLink, resultCard, cleanupArea, reclaimArea, undoBtn, barBg, abortBtn, logBox, advDetails);
     root.append(toggleBtn, panel);
     document.body.appendChild(root);
 
@@ -755,6 +988,8 @@
     let matchedAccount = null;
     let activePlan = null;
     let activeReclaimPlan = null;
+    let pendingCheckpoint = null;
+    let autoLoadedAccount = "";
     let albumCreatedForActivePlan = false;
     let lastTrashedPlan = null;
 
@@ -850,7 +1085,20 @@
       const canApi = !busy && apiOnline && Boolean(matchedAccount);
       setBtnEnabled(scanSyncBtn, canApi);
       setBtnEnabled(cachedPlanBtn, canApi);
+      setBtnEnabled(forceFullBtn, canApi);
       setBtnEnabled(dlOnlyBtn, !busy);
+
+      if (pendingCheckpoint && matchedAccount && pendingCheckpoint.account === matchedAccount.name) {
+        const cnt = (pendingCheckpoint.items || []).length;
+        scanSyncBtn.textContent = `▶️ 继续上次扫描（已存断点 ${cnt} 条）`;
+        scanSyncBtn.style.background = "#e37400";
+        discardCkptLink.style.display = "inline-block";
+        discardCkptLink.disabled = busy;
+      } else {
+        scanSyncBtn.textContent = "① 增量扫描同步（缓存提速 + 断点续扫）";
+        scanSyncBtn.style.background = "#1a73e8";
+        discardCkptLink.style.display = "none";
+      }
 
       const hasPlan = Boolean(activePlan) && Number(activePlan?.summary?.total_to_trash || 0) > 0;
       if (hasPlan) {
@@ -911,11 +1159,40 @@
             : `Pixel XL：${dev.state || "未知"}`;
         const poolLine = ab ? `池子 [${ab.account}]：${ab.item_count}项 / ${fmtSize(ab.total_bytes)}` : "池子空闲";
         statusCard.style.color = "#e8eaed";
+        const invDateShort = acc.latest_inventory_exported_at ? acc.latest_inventory_exported_at.slice(0, 16).replace("T", " ") + " UTC" : "尚未上传";
         statusCard.textContent =
           `✅ ${acc.name} ↔ ${email} (${prefix})\n` +
           `待传 ${fmtSize(acc.pending_bytes)} (${acc.pending_count}) | 已备 ${fmtSize(acc.backed_up_bytes)} | 已跳过 ${fmtSize(acc.skipped_cloud_bytes)}\n` +
-          `${poolLine} | ${devLine}`;
+          `${poolLine} | ${devLine}\n` +
+          `群晖清单：${invDateShort}`;
         await loadSavedUndo(acc.name);
+        pendingCheckpoint = await loadScanCheckpoint(email);
+
+        // Auto-load fresh cached plans from Synology on panel open -> ZERO scanning needed to clean or reclaim quota!
+        if (acc.latest_inventory_exported_at && autoLoadedAccount !== acc.name && !activePlan && !activeReclaimPlan) {
+          const invAgeDays = (Date.now() - Date.parse(acc.latest_inventory_exported_at)) / (86400 * 1000);
+          if (Number.isFinite(invAgeDays) && invAgeDays >= -0.5 && invAgeDays <= 7.0) {
+            autoLoadedAccount = acc.name;
+            try {
+              const resp = await apiCall(
+                apiUrl,
+                apiToken,
+                "POST",
+                "/api/v1/plan-cleanup",
+                { account: acc.name, google_email: email },
+                30000
+              );
+              primaryCleanBtn.style.display = "block";
+              renderActivePlan(resp.plan, "⚡ 已免扫描自动加载群晖最新计划（无需重扫即可直接清理/洗配额）：");
+              renderReclaimPlan(resp.reclaim_plan || null);
+              setLog(
+                `⚡ 已加载群晖缓存计划（待清理 ${resp.summary?.total_to_trash || 0} 项 | 洗配额 ${resp.reclaim_summary?.total_to_trash || 0} 项），可直接操作无需重扫。`
+              );
+            } catch (_) {
+              // ignore silent auto-load error
+            }
+          }
+        }
       } catch (err) {
         statusCard.style.color = "#fde293";
         statusCard.textContent = `当前账号：${email} (${prefix})\n⚠️ 无法连接群晖：${err?.message || err}\n请点右上角 ⚙️ 检查地址与 Token。`;
@@ -932,11 +1209,36 @@
       try {
         await fn();
       } catch (err) {
-        setLog(`❌ ${err?.message || err}`, true);
+        if (err?.isPausedCheckpoint) {
+          pendingCheckpoint = await loadScanCheckpoint(getSignedInEmail());
+          setLog(`⏸️ ${err.message}`, false);
+        } else {
+          setLog(`❌ ${err?.message || err}`, true);
+        }
       } finally {
         busy = false;
         abortBtn.style.display = "none";
         updateButtons();
+      }
+    }
+
+    async function pruneServerInventoryQuietly(accName, mediaKeys) {
+      if (!accName || !Array.isArray(mediaKeys) || mediaKeys.length === 0) return;
+      try {
+        await apiCall(
+          apiUrl,
+          apiToken,
+          "POST",
+          "/api/v1/inventory-prune",
+          {
+            account: accName,
+            google_email: getSignedInEmail(),
+            media_keys: mediaKeys,
+          },
+          60000
+        );
+      } catch (err) {
+        console.warn("[pixel-sync] server inventory prune skipped:", err);
       }
     }
 
@@ -948,6 +1250,7 @@
       if (accName) {
         await gmSet(KEY_LAST_TRASHED_PREFIX + accName, JSON.stringify(planObj));
         await loadSavedUndo(accName);
+        await pruneServerInventoryQuietly(accName, planObj.trash_media_keys || []);
       }
       // Clear active plan immediately so user never accidentally sees stale count or re-runs on same batch!
       activePlan = null;
@@ -955,9 +1258,8 @@
       resultCard.style.display = "block";
       resultCard.style.color = "#81c995";
       resultCard.textContent =
-        `✅ 已将这 ${n} 项移入 Google Photos 60 天回收站！\n` +
-        `• 想确认效果：点下方「打开回收站查看」\n` +
-        `• 想刷新最新待清理数：再点上方蓝色「① 一键扫描同步」即可（会重扫实时图库）。`;
+        `✅ 已将这 ${n} 项移入 Google Photos 60 天回收站，并已同步修剪群晖缓存清单（无需重扫）！\n` +
+        `• 想确认效果：点下方「打开回收站查看」`;
       cleanupArea.style.display = "block";
       primaryCleanBtn.style.display = "none";
       directTrashLink.style.display = "none";
@@ -994,36 +1296,66 @@
       setLog("正在停止...");
     });
 
-    // MAIN BUTTON 1: Scan live -> upload -> auto-apply skip -> compute fresh cleanup plan!
+    async function doScanAndSync(forceFull = false) {
+      if (!matchedAccount) return;
+      primaryCleanBtn.style.display = "block";
+      const payload = await extractCloudInventory(
+        matchedAccount.name,
+        setProgress,
+        () => abortFlag,
+        { forceFull, resumeCheckpoint: forceFull ? null : pendingCheckpoint }
+      );
+      pendingCheckpoint = null;
+      setProgress(
+        90,
+        `扫描完成 (${payload.total} 条，缓存命中 ${payload.cache_hits || 0} / 新拉 ${payload.fetched_new || 0})，正在同步群晖...`
+      );
+      const skipQ = skipQuotaChk.checked ? "1" : "0";
+      const resp = await apiCall(
+        apiUrl,
+        apiToken,
+        "POST",
+        `/api/v1/inventory?apply=1&with_plan=1&skip_quota_consuming=${skipQ}`,
+        payload,
+        600000
+      );
+      const imp = resp.import_result || {};
+      const impLine =
+        `✅ 跳过已更新：自动跳过 ${imp.total_skipped || 0} 项（省 ${fmtSize(imp.saved_bytes)}）` +
+        ` | 留待升Live ${imp.keep_to_replace_static || 0} | 洗配额 ${imp.keep_to_reclaim_quota || 0}`;
+      if (resp.plan) {
+        renderActivePlan(resp.plan, impLine);
+      } else {
+        resultCard.style.display = "block";
+        resultCard.style.color = "#81c995";
+        resultCard.textContent = impLine;
+      }
+      renderReclaimPlan(resp.reclaim_plan || null);
+      setProgress(100, `✅ 增量同步完成（缓存命中 ${payload.cache_hits || 0} 条，仅新拉 ${payload.fetched_new || 0} 条详情）！`);
+      await refreshStatus();
+    }
+
+    // MAIN BUTTON 1: Incremental / Resumable Scan + Auto-Skip + Fresh Plans!
     scanSyncBtn.addEventListener("click", () => {
       if (!matchedAccount) return;
+      runGuarded(() => doScanAndSync(false));
+    });
+
+    discardCkptLink.addEventListener("click", async () => {
+      if (busy) return;
+      await clearScanCheckpoint(getSignedInEmail());
+      pendingCheckpoint = null;
+      updateButtons();
+      setLog("已清除断点，下次将从头开始（保留本地详情缓存加速）。");
+    });
+
+    forceFullBtn.addEventListener("click", () => {
+      if (!matchedAccount) return;
+      if (!window.confirm("确认清空本地详情缓存并强制全量重扫？")) return;
       runGuarded(async () => {
-        primaryCleanBtn.style.display = "block";
-        const payload = await extractCloudInventory(matchedAccount.name, setProgress, () => abortFlag);
-        setProgress(90, `扫描完成 (${payload.total} 条)，正在同步群晖并更新跳过与清理清单...`);
-        const skipQ = skipQuotaChk.checked ? "1" : "0";
-        const resp = await apiCall(
-          apiUrl,
-          apiToken,
-          "POST",
-          `/api/v1/inventory?apply=1&with_plan=1&skip_quota_consuming=${skipQ}`,
-          payload,
-          600000
-        );
-        const imp = resp.import_result || {};
-        const impLine =
-          `✅ 跳过已更新：自动跳过 ${imp.total_skipped || 0} 项（省 ${fmtSize(imp.saved_bytes)}）` +
-          ` | 留待升Live ${imp.keep_to_replace_static || 0} | 洗配额 ${imp.keep_to_reclaim_quota || 0}`;
-        if (resp.plan) {
-          renderActivePlan(resp.plan, impLine);
-        } else {
-          resultCard.style.display = "block";
-          resultCard.style.color = "#81c995";
-          resultCard.textContent = impLine;
-        }
-        renderReclaimPlan(resp.reclaim_plan || null);
-        setProgress(100, "✅ 扫描、跳过同步与最新清理/洗配额检查全部完成！");
-        await refreshStatus();
+        await clearScanCheckpoint(getSignedInEmail());
+        pendingCheckpoint = null;
+        await doScanAndSync(true);
       });
     });
 
@@ -1037,7 +1369,8 @@
         const accName = planCopy.account || matchedAccount.name;
         await gmSet(KEY_LAST_TRASHED_PREFIX + accName, JSON.stringify(planCopy));
         await loadSavedUndo(accName);
-        setProgress(92, "旧占空间副本已入回收站，正在通知群晖重新排队由 Pixel 1 上传免空间原画质版...");
+        setProgress(90, "旧占空间副本已入回收站，正在同步修剪清单并排入 Pixel 1 重传队列...");
+        await pruneServerInventoryQuietly(accName, planCopy.trash_media_keys || []);
         const rq = await apiCall(apiUrl, apiToken, "POST", "/api/v1/reclaim-requeue", {
           account: accName,
           google_email: getSignedInEmail(),

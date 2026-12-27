@@ -1993,6 +1993,17 @@ class TestRedTeamRegressions(unittest.TestCase):
                 self.assertEqual(code_pl, 200)
                 self.assertEqual(pl["plan"]["google_email"], "alice@example.com")
                 self.assertEqual(pl["summary"]["total_to_trash"], 0)
+                self.assertIn("reclaim_plan", pl)
+
+                # 5b) Server-side inventory-prune removes trashed mediaKeys cleanly without full rescan!
+                code_pr, pr = req(
+                    "POST",
+                    "/api/v1/inventory-prune",
+                    body={"account": "alice", "google_email": "alice@example.com", "media_keys": ["MK1"]},
+                )
+                self.assertEqual(code_pr, 200)
+                self.assertEqual(pr["pruned"], 1)
+                self.assertEqual(pr["remaining_total"], 0)
             finally:
                 srv.shutdown()
                 srv.server_close()

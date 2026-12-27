@@ -549,6 +549,61 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
                 return
 
+            if parsed.path == "/api/v1/inventory-prune":
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    raw_keys = body.get("media_keys")
+                    if not isinstance(raw_keys, list):
+                        raise ValueError("media_keys must be a JSON array of strings")
+                    prune_keys = {str(k).strip() for k in raw_keys if str(k).strip()}
+                    inv_path = _find_latest_inventory(cfg.data_dir, acc.name)
+                    if inv_path is None:
+                        raise FileNotFoundError(f"No uploaded cloud inventory found for account {acc.name!r}")
+                    raw_inv = json.loads(inv_path.read_text(encoding="utf-8"))
+                    if not isinstance(raw_inv, dict) or not isinstance(raw_inv.get("items"), list):
+                        raise ValueError("Invalid cached inventory format")
+                    if str(raw_inv.get("account") or "") != acc.name:
+                        raise ValueError("Cached inventory account mismatch")
+                    orig_items = raw_inv["items"]
+                    kept_items = [it for it in orig_items if not (isinstance(it, dict) and str(it.get("mediaKey") or "").strip() in prune_keys)]
+                    pruned_count = len(orig_items) - len(kept_items)
+                    if pruned_count > 0:
+                        raw_inv["items"] = kept_items
+                        raw_inv["total"] = len(kept_items)
+                        if "enriched" in raw_inv and isinstance(raw_inv["enriched"], int):
+                            raw_inv["enriched"] = min(raw_inv["enriched"], len(kept_items))
+                        latest_path = cfg.data_dir / f"cloud_inventory_{acc.name}_latest.json"
+                        tmp_p = cfg.data_dir / f".cloud_inventory_{acc.name}.{os.getpid()}.{time.time_ns()}.tmp"
+                        try:
+                            tmp_p.write_text(json.dumps(raw_inv, ensure_ascii=False), encoding="utf-8")
+                            _load_cloud_inventory(tmp_p, expected_account=acc.name, expected_email=acc.google_email)
+                            os.replace(tmp_p, latest_path)
+                        except Exception:
+                            tmp_p.unlink(missing_ok=True)
+                            raise
+                        inv_path = latest_path
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "pruned": pruned_count,
+                            "remaining_total": len(kept_items),
+                        },
+                    )
+                except FileNotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/inventory-prune failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {parsed.path}"})
 
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
