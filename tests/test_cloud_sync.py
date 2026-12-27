@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -2377,6 +2377,109 @@ class TestRedTeamRegressions(unittest.TestCase):
             out_name, out_sz, _ = stage_item(FakeETOk(), src, root / "work", root / "stage", "video", "IMG_3626.MOV")
             self.assertEqual(out_sz, 180_000)
             self.assertTrue((root / "stage" / out_name).is_file())
+
+    def test_import_cloud_skips_tz_shifted_and_exif_verified_exact_free_originals(self) -> None:
+        """Exact (stem, size, media_kind) free originals with timezone-shifted mtime or EXIF capture time must skip."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice")
+            (acc.source_root / "2024").mkdir(parents=True, exist_ok=True)
+            drifted_file = acc.source_root / "2024" / "IMG_2002.JPG"
+            drifted_file.write_bytes(b"x" * 2_000_000)
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+
+            # 1) PNG screenshot with exact 16h (57600s) timezone shift between UTC-8 cloud & UTC+8 NAS mtime
+            db.upsert_discovered("alice", "2020/IMG_2001.PNG", "photo", 768752, 1581000000.0)
+            # 2) JPG whose mtime drifted 5 days later on copy, but EXIF DateTimeOriginal matches cloud exactly
+            db.upsert_discovered("alice", "2024/IMG_2002.JPG", "photo", 2_000_000, 1730432000.0)
+            # 3) Byte-identical quota-consuming item -> must NOT skip, must report quota_sha1_dedup_blocked
+            db.upsert_discovered("alice", "2024/IMG_2003.JPG", "photo", 3_000_000, 1730500000.0)
+            # 4) Different photo 1 year later with same stem & size (no EXIF match) -> must NOT skip
+            db.upsert_discovered("alice", "2025/IMG_2001.PNG", "photo", 768752, 1612536000.0)
+            db.commit()
+
+            # 2024-10-27 12:00:00 +08:00 == 1730001600
+            exif_ts_ms = int(
+                datetime(2024, 10, 27, 12, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000
+            )
+            cloud = {
+                "account": "alice",
+                "google_email": "owner@example.com",
+                "exported_at": _fresh_iso(),
+                "items": [
+                    {
+                        "mediaKey": "mk_tz",
+                        "dedupKey": "dk_tz",
+                        "fileName": "IMG_2001.PNG",
+                        "timestamp": int((1581000000.0 + 57600.0) * 1000),
+                        "timezoneOffset": -28800000,
+                        "size": 768752,
+                        "isLivePhoto": False,
+                        "takesUpSpace": False,
+                        "isOriginalQuality": True,
+                        "isOwned": True,
+                    },
+                    {
+                        "mediaKey": "mk_exif",
+                        "dedupKey": "dk_exif",
+                        "fileName": "IMG_2002.JPG",
+                        "timestamp": exif_ts_ms,
+                        "timezoneOffset": 28800000,
+                        "size": 2_000_000,
+                        "isLivePhoto": False,
+                        "takesUpSpace": False,
+                        "isOriginalQuality": True,
+                        "isOwned": True,
+                    },
+                    {
+                        "mediaKey": "mk_quota",
+                        "dedupKey": "dk_quota",
+                        "fileName": "IMG_2003.JPG",
+                        "timestamp": 1730500000000,
+                        "timezoneOffset": 28800000,
+                        "size": 3_000_000,
+                        "isLivePhoto": False,
+                        "takesUpSpace": True,
+                        "isOriginalQuality": True,
+                        "isOwned": True,
+                    },
+                ],
+            }
+            inv = root / "cloud.json"
+            inv.write_text(json.dumps(cloud), encoding="utf-8")
+
+            class FakeExifHelper:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def get_tags(self, paths, tags=None, params=None):
+                    return [
+                        {
+                            "SourceFile": str(drifted_file),
+                            "EXIF:DateTimeOriginal": "2024:10:27 12:00:00",
+                        }
+                    ]
+
+            with patch("app.cloud_sync.exiftool.ExifToolHelper", FakeExifHelper):
+                res = import_cloud_inventory(cfg, db, acc, inv, skip_quota_consuming=False, apply=True)
+
+            self.assertEqual(res["skip_cloud_exact"], 2)
+            self.assertEqual(res["quota_sha1_dedup_blocked"], 1)
+            self.assertEqual(res["quota_sha1_dedup_blocked_bytes"], 3_000_000)
+            self.assertEqual(res["keep_new"], 1)
+            rows = {
+                r["rel_path"]: (r["status"], r["error_msg"])
+                for r in db.conn.execute("SELECT rel_path, status, error_msg FROM items").fetchall()
+            }
+            self.assertEqual(rows["2020/IMG_2001.PNG"], ("skipped_cloud", "cloud_exact_stem_size_tz"))
+            self.assertEqual(rows["2024/IMG_2002.JPG"], ("skipped_cloud", "cloud_exact_stem_size_exif"))
+            self.assertEqual(rows["2024/IMG_2003.JPG"][0], "pending")
+            self.assertEqual(rows["2025/IMG_2001.PNG"][0], "pending")
+            db.close()
 
 
 if __name__ == "__main__":

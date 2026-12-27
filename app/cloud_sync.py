@@ -191,6 +191,17 @@ def _load_cloud_inventory(
     return meta, normalized
 
 
+def _is_tz_boundary_delta(dt: float, tol_sec: float = 60.0) -> bool:
+    """True when |dt| <= tol_sec, or <= 24h within ±tol_sec of a 30-minute timezone offset."""
+    adt = abs(dt)
+    if adt <= tol_sec:
+        return True
+    if adt > 86400.0 + tol_sec:
+        return False
+    rem = adt % 1800.0
+    return rem <= tol_sec or (1800.0 - rem) <= tol_sec
+
+
 def _parse_exif_datetime(val: Any, tz_offset_sec: int | None = None) -> float | None:
     if not val:
         return None
@@ -276,12 +287,15 @@ def import_cloud_inventory(
         "requeued_from_skipped": 0,
         "keep_to_replace_static": 0,
         "keep_to_reclaim_quota": 0,
+        "quota_sha1_dedup_blocked": 0,
+        "quota_sha1_dedup_blocked_bytes": 0,
         "keep_new": 0,
         "saved_bytes": 0,
         "applied_skipped": 0,
     }
 
     need_exif_rows: list[tuple[Any, list[dict[str, Any]]]] = []
+    need_exif_exact_rows: list[tuple[Any, list[dict[str, Any]]]] = []
 
     for row in candidate_rows:
         is_prev_skipped = row["status"] == "skipped_cloud"
@@ -337,15 +351,24 @@ def import_cloud_inventory(
                 stats["keep_new"] += 1
             continue
 
-        # Normal photo or video: require stem + exact byte size + same media kind + timestamp within ±60s + original quality
+        # Normal photo or video: require stem + exact byte size + same media kind + timestamp
+        # (within ±60s or half-hour timezone offset within ±24h), with EXIF DateTimeOriginal fallback
+        # for mtime-drifted copies (e.g. AirDrop/re-saved files).
         size_cands = by_stem_size.get((stem, local_size, local_is_video), [])
         time_matched = [
-            c for c in size_cands if c["timestamp"] is not None and abs(c["timestamp"] - local_mtime) <= 60.0
+            c
+            for c in size_cands
+            if c["timestamp"] is not None and _is_tz_boundary_delta(c["timestamp"] - local_mtime, tol_sec=60.0)
         ]
         if time_matched:
             if any(quota_and_quality_ok(c) for c in time_matched):
                 if not is_prev_skipped:
-                    skip_decisions.append((row["id"], "cloud_exact_stem_size_time", local_size, local_mtime, local_pv_size, local_pv_mtime))
+                    reason = (
+                        "cloud_exact_stem_size_time"
+                        if any(abs(c["timestamp"] - local_mtime) <= 60.0 for c in time_matched if quota_and_quality_ok(c))
+                        else "cloud_exact_stem_size_tz"
+                    )
+                    skip_decisions.append((row["id"], reason, local_size, local_mtime, local_pv_size, local_pv_mtime))
                     stats["skip_cloud_exact"] += 1
                     stats["saved_bytes"] += local_size
             else:
@@ -353,6 +376,13 @@ def import_cloud_inventory(
                     unskip_ids.append(row["id"])
                 else:
                     stats["keep_to_reclaim_quota"] += 1
+                    if any(c["takesUpSpace"] is True for c in time_matched):
+                        stats["quota_sha1_dedup_blocked"] += 1
+                        stats["quota_sha1_dedup_blocked_bytes"] += local_size
+            continue
+
+        if size_cands:
+            need_exif_exact_rows.append((row, size_cands))
             continue
 
         if is_prev_skipped:
@@ -360,35 +390,49 @@ def import_cloud_inventory(
         else:
             stats["keep_new"] += 1
 
-    # Second pass: resolve Live Photo timestamp differences using EXIF DateTimeOriginal + cloud candidate's timezoneOffset
-    if need_exif_rows:
-        existing_paths = [str(acc.source_root / r["rel_path"]) for r, _ in need_exif_rows if (acc.source_root / r["rel_path"]).exists()]
-        exif_raw_map: dict[str, Any] = {}
+    # Second pass: resolve timestamp differences using EXIF DateTimeOriginal / QuickTime CreateDate
+    if need_exif_rows or need_exif_exact_rows:
+        all_exif_rows = [r for r, _ in need_exif_rows] + [r for r, _ in need_exif_exact_rows]
+        existing_paths = list(
+            dict.fromkeys(
+                str(acc.source_root / r["rel_path"]) for r in all_exif_rows if (acc.source_root / r["rel_path"]).exists()
+            )
+        )
+        exif_raw_map: dict[str, tuple[Any, str | None]] = {}
         if existing_paths:
             try:
                 with exiftool.ExifToolHelper() as et:
                     for i in range(0, len(existing_paths), 80):
                         chunk = existing_paths[i : i + 80]
-                        metas = et.get_tags(chunk, tags=["DateTimeOriginal", "CreateDate"], params=["-fast"])
+                        metas = et.get_tags(chunk, tags=["DateTimeOriginal", "CreateDate", "OffsetTimeOriginal"], params=["-fast"])
                         for m in metas:
                             sf = m.get("SourceFile")
-                            raw_dt = m.get("EXIF:DateTimeOriginal") or m.get("QuickTime:CreateDate")
+                            raw_dt = m.get("EXIF:DateTimeOriginal") or m.get("QuickTime:CreateDate") or m.get("EXIF:CreateDate")
+                            off = m.get("EXIF:OffsetTimeOriginal")
                             if sf and raw_dt:
-                                exif_raw_map[sf] = raw_dt
+                                exif_raw_map[sf] = (raw_dt, str(off).strip() if off else None)
             except Exception as exc:
                 log.warning("EXIF timestamp verification skipped due to error: %s", exc)
+
+        def _parse_with_optional_offset(raw_dt: Any, offset_str: str | None, fallback_tz: int | None) -> float | None:
+            if offset_str and isinstance(raw_dt, str) and not re.search(r"[+-]\d{2}:?\d{2}$", raw_dt.strip()):
+                parsed = _parse_exif_datetime(f"{raw_dt.strip()}{offset_str}", tz_offset_sec=fallback_tz)
+                if parsed is not None:
+                    return parsed
+            return _parse_exif_datetime(raw_dt, tz_offset_sec=fallback_tz)
 
         for row, live_cands in need_exif_rows:
             is_prev_skipped = row["status"] == "skipped_cloud"
             local_size = int(row["size"])
             sf = str(acc.source_root / row["rel_path"])
-            raw_dt = exif_raw_map.get(sf)
+            raw_entry = exif_raw_map.get(sf)
             matched = []
-            if raw_dt:
+            if raw_entry:
+                raw_dt, off_str = raw_entry
                 for c in live_cands:
                     if c["size"] is None or c["size"] < local_size:
                         continue
-                    ts_val = _parse_exif_datetime(raw_dt, tz_offset_sec=c["timezoneOffsetSec"])
+                    ts_val = _parse_with_optional_offset(raw_dt, off_str, c["timezoneOffsetSec"])
                     if ts_val is not None and c["timestamp"] is not None and abs(c["timestamp"] - ts_val) <= 10.0:
                         matched.append(c)
             if matched:
@@ -411,6 +455,53 @@ def import_cloud_inventory(
                         unskip_ids.append(row["id"])
                     else:
                         stats["keep_to_reclaim_quota"] += 1
+            else:
+                if is_prev_skipped:
+                    unskip_ids.append(row["id"])
+                else:
+                    stats["keep_new"] += 1
+
+        for row, size_cands in need_exif_exact_rows:
+            is_prev_skipped = row["status"] == "skipped_cloud"
+            local_size = int(row["size"])
+            local_is_video = row["item_type"] == "video"
+            sf = str(acc.source_root / row["rel_path"])
+            raw_entry = exif_raw_map.get(sf)
+            matched = []
+            if raw_entry:
+                raw_dt, off_str = raw_entry
+                for c in size_cands:
+                    if c["timestamp"] is None:
+                        continue
+                    ts_candidates = [_parse_with_optional_offset(raw_dt, off_str, c["timezoneOffsetSec"])]
+                    if local_is_video:
+                        # QuickTime CreateDate is UTC by specification, though some devices write local time
+                        ts_candidates.append(_parse_exif_datetime(raw_dt, tz_offset_sec=0))
+                    if any(tv is not None and abs(c["timestamp"] - tv) <= 60.0 for tv in ts_candidates):
+                        matched.append(c)
+            if matched:
+                if any(quota_and_quality_ok(c) for c in matched):
+                    if not is_prev_skipped:
+                        skip_decisions.append(
+                            (
+                                row["id"],
+                                "cloud_exact_stem_size_exif",
+                                local_size,
+                                float(row["mtime"]),
+                                int(row["paired_video_size"] or 0),
+                                float(row["paired_video_mtime"] or 0.0),
+                            )
+                        )
+                        stats["skip_cloud_exact"] += 1
+                        stats["saved_bytes"] += local_size
+                else:
+                    if is_prev_skipped:
+                        unskip_ids.append(row["id"])
+                    else:
+                        stats["keep_to_reclaim_quota"] += 1
+                        if any(c["takesUpSpace"] is True for c in matched):
+                            stats["quota_sha1_dedup_blocked"] += 1
+                            stats["quota_sha1_dedup_blocked_bytes"] += local_size
             else:
                 if is_prev_skipped:
                     unskip_ids.append(row["id"])
