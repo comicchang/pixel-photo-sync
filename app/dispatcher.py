@@ -641,8 +641,14 @@ class Dispatcher:
 
         return False
 
-    def _handle_residual_gate(self, serial: str, acc: AccountProfile, count: int, where: str) -> None:
-        """Rate-limited residual gate: prevents 30s UI hammering and advances rotation so other accounts never starve."""
+    def _handle_residual_gate(self, serial: str, acc: AccountProfile, count: int, where: str) -> bool:
+        """
+        Rate-limited residual gate:
+        - In TEST_LIMIT > 0 or non-ADB mode: triggers rate-limited Free up space and rotates accounts.
+        - In production ADB mode (TEST_LIMIT == 0): tries native Free up space once; if untracked
+          residual copies STILL remain in DCIM/PixelSync_*, evicts them from Pixel's temporary folder
+          (NAS :ro originals untouched) and returns True so cleanup failure NEVER blocks the next stage!
+        """
         now = time.time()
         last_ts = self._residual_freeup_ts.get(acc.name, 0.0)
         if now - last_ts >= 1800:
@@ -651,16 +657,49 @@ class Dispatcher:
             res = self.adb.trigger_native_free_up_space(serial, acc)
             if "pin_missing" in res["outcome"] or "pin_rejected" in res["outcome"] or "account_mismatch" in res["outcome"]:
                 self._handle_profile_error(acc, res["outcome"])
-        else:
-            log.warning("[%s] Residual %d file(s) persist in %s (cooldown active); rotating to next account.", acc.name, count, where)
+                self._clear_turn_if_account(acc.name)
+                self.db.set_kv("last_served_account", acc.name)
+                return False
+
+        if self.cfg.test_limit == 0 and acc.transport == "adb":
+            rem = self.adb.list_device_sync_files(
+                serial,
+                acc.device_sync_dir,
+                create_if_missing=False,
+                android_user_id=acc.android_user_id,
+            )
+            if not rem:
+                return True
+            deleted, still_present = self.adb.delete_device_sync_files(
+                serial,
+                acc.device_sync_dir,
+                sorted(rem),
+                android_user_id=acc.android_user_id,
+            )
+            log.warning(
+                "[%s] Non-blocking residual recovery in %s: evicted %d untracked temp file(s), %d still present; continuing to next stage without blocking.",
+                acc.name,
+                where,
+                len(deleted),
+                len(still_present),
+            )
             self.notifier.send(
-                f"⚠️ <b>Pixel Photo Sync [{esc(acc.name)}] 残留文件阻断</b>：<code>{esc(where)}</code> 存在 {count} 个未清理残留文件，已暂时跳过该账号优先轮转其他账号，请排查。",
-                dedup_key=f"residual_{acc.name}",
+                f"ℹ️ <b>Pixel Photo Sync [{esc(acc.name)}] 非阻塞残留自愈</b>：<code>{esc(where)}</code> 原生释放未清净的 {len(rem)} 个临时副本已自动清理 {len(deleted)} 个（NAS 原片无损），继续下一阶段不阻塞。",
+                dedup_key=f"residual_evict_{acc.name}",
                 cooldown_sec=3600,
             )
+            return True
+
+        log.warning("[%s] Residual %d file(s) persist in %s (cooldown active); rotating to next account.", acc.name, count, where)
+        self.notifier.send(
+            f"⚠️ <b>Pixel Photo Sync [{esc(acc.name)}] 残留文件阻断</b>：<code>{esc(where)}</code> 存在 {count} 个未清理残留文件，已暂时跳过该账号优先轮转其他账号，请排查。",
+            dedup_key=f"residual_{acc.name}",
+            cooldown_sec=3600,
+        )
         # Advance rotation cursor so a blocked account never starves the sibling account
         self._clear_turn_if_account(acc.name)
         self.db.set_kv("last_served_account", acc.name)
+        return False
 
     def _step(self) -> None:
         self._recover_interrupted_preparing_batch()
@@ -822,8 +861,8 @@ class Dispatcher:
                 self.db.set_kv("last_served_account", next_acc.name)
                 return
             if dev_files:
-                self._handle_residual_gate(serial, next_acc, len(dev_files), next_acc.device_sync_dir)
-                return
+                if not self._handle_residual_gate(serial, next_acc, len(dev_files), next_acc.device_sync_dir):
+                    return
             next_acc.staging_dir.mkdir(parents=True, exist_ok=True)
             orphan = _staging_media_files_strict(next_acc.staging_dir)
             if orphan is None:
@@ -973,6 +1012,13 @@ class Dispatcher:
                     if is_refill:
                         log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
                         self._push_fail_streak.pop(batch_id, None)
+                    elif self.cfg.test_limit == 0:
+                        log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
+                        self._push_fail_streak.pop(batch_id, None)
+                        _remove_staging_files(acc.staging_dir, [r["output_name"] for r in items if r["output_name"]])
+                        self.db.abandon_batch(batch_id, reason=_scrub_pin_text(f"adb_push_failed_nonblocking({fails}): {first_err[:120]}", self.cfg))
+                        self._clear_turn_if_account(acc.name)
+                        self.db.set_kv("last_served_account", acc.name)
                     else:
                         self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {first_err[:120]}", self.cfg))
                     self.notifier.send(
@@ -1007,6 +1053,13 @@ class Dispatcher:
                         if is_refill:
                             log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
                             self._push_fail_streak.pop(batch_id, None)
+                        elif self.cfg.test_limit == 0:
+                            log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
+                            self._push_fail_streak.pop(batch_id, None)
+                            _remove_staging_files(acc.staging_dir, [r["output_name"] for r in items if r["output_name"]])
+                            self.db.abandon_batch(batch_id, reason=_scrub_pin_text(f"adb_push_failed_nonblocking({fails}): {str(exc)[:120]}", self.cfg))
+                            self._clear_turn_if_account(acc.name)
+                            self.db.set_kv("last_served_account", acc.name)
                         else:
                             self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {str(exc)[:120]}", self.cfg))
                         self.notifier.send(
@@ -1511,6 +1564,21 @@ class Dispatcher:
             self._finalize_batch(acc, batch_id, res["outcome"], serial=serial)
             return
 
+        # Non-blocking cleanup failure handoff (production ADB mode):
+        # Cleanup failures NEVER block the next batch, refill, or sibling account rotation!
+        # - Small stubborn stragglers (<= 25 files): mark `failed` (NEVER `backed_up`), evict temp copies from Pixel,
+        #   finalize batch cleanly, and immediately move on.
+        # - Large whole-batch cleanup failure (> 25 files): evict temp copies from Pixel to protect storage,
+        #   abandon batch so all un-cleared items return safely to `pending`, and rotate immediately.
+        eff_max_attempts = (
+            min(2, self.cfg.max_stuck_freeup_attempts)
+            if (draining and self.cfg.test_limit == 0 and acc.transport == "adb")
+            else self.cfg.max_stuck_freeup_attempts
+        )
+        if self.cfg.test_limit == 0 and acc.transport == "adb" and attempts >= eff_max_attempts:
+            self._release_cleanup_failed_batch(serial, acc, batch_id, still_left, res, draining=draining)
+            return
+
         still_bytes = sum(int(r["output_size"] or 0) for r in still_left)
         new_status = "stuck" if attempts >= self.cfg.max_stuck_freeup_attempts else "on_device"
         # Consume authorization token for surviving files after settlement deadline (zero lingering fail-open window!)
@@ -1534,6 +1602,76 @@ class Dispatcher:
                 f"上次 UI 状态：<code>{esc(res['outcome'])}</code>（详情见 <code>/volume1/docker/pixel-photo-sync/data/logs/ui_dump_{esc(acc.name)}.xml</code>）。",
                 dedup_key=f"stuck_{batch_id}",
                 cooldown_sec=43200,
+            )
+
+    def _release_cleanup_failed_batch(
+        self,
+        serial: str,
+        acc: AccountProfile,
+        batch_id: str,
+        still_left: list[object],
+        res: dict[str, object],
+        draining: bool = False,
+    ) -> None:
+        """
+        Non-blocking release when Google Photos cleanup fails repeatedly:
+        - NEVER falsely marks un-cleared files as `backed_up`.
+        - NEVER touches NAS :ro originals.
+        - Evicts temporary copies from Pixel's managed DCIM/PixelSync_* dir (best-effort) so Pixel never fills up.
+        - Closes/abandons the batch so the next batch or sibling account starts immediately with zero stall.
+        """
+        out_names = [r["output_name"] for r in still_left if r["output_name"]]
+        sample_names = ", ".join(r["output_name"] or r["rel_path"] for r in still_left[:5])
+        reason_short = _scrub_pin_text(f"{res.get('outcome', 'unknown')}: {str(res.get('detail', ''))[:100]}", self.cfg)
+
+        deleted_dev, still_dev = self.adb.delete_device_sync_files(
+            serial,
+            acc.device_sync_dir,
+            out_names,
+            android_user_id=acc.android_user_id,
+        )
+        _remove_staging_files(acc.staging_dir, out_names)
+
+        if len(still_left) <= 25:
+            err_msg = f"freeup_failed_quarantined({reason_short})"
+            for row in still_left:
+                self.db.mark_item_failed(row["id"], err_msg, batch_id=batch_id)
+            if draining:
+                self._clear_turn_if_account(acc.name)
+            self._finalize_batch(acc, batch_id, f"nonblocking_quarantined({len(still_left)})", serial=serial)
+            log.warning(
+                "[%s] Non-blocking cleanup handoff on %s: quarantined %d stubborn item(s) as failed (evicted %d/%d from Pixel, %d left on device); advancing immediately.",
+                acc.name,
+                batch_id,
+                len(still_left),
+                len(deleted_dev),
+                len(out_names),
+                len(still_dev),
+            )
+            self.notifier.send(
+                f"⏭️ <b>Pixel Photo Sync [{esc(acc.name)}] 非阻塞隔离滞留项</b>\n"
+                f"批次 <code>{esc(batch_id)}</code> 清理失败遗留 <b>{len(still_left)}</b> 个顽固文件，已从手机临时目录清退 {len(deleted_dev)} 个并标为 <code>failed</code>（NAS 原片无损，绝不误标已备份），立即进入下一阶段不阻塞。\n"
+                f"样例：<code>{esc(sample_names)}</code>",
+                dedup_key=f"nonblocking_quarantine_{batch_id}",
+                cooldown_sec=3600,
+            )
+        else:
+            self.db.abandon_batch(batch_id, reason=f"freeup_failed_nonblocking_requeue({reason_short})")
+            self._clear_turn_if_account(acc.name)
+            self.db.set_kv("last_served_account", acc.name)
+            log.warning(
+                "[%s] Non-blocking cleanup handoff on %s: requeued %d un-cleared item(s) to pending (evicted %d/%d from Pixel); rotating accounts immediately.",
+                acc.name,
+                batch_id,
+                len(still_left),
+                len(deleted_dev),
+                len(out_names),
+            )
+            self.notifier.send(
+                f"⏭️ <b>Pixel Photo Sync [{esc(acc.name)}] 清理失败非阻塞轮转</b>\n"
+                f"批次 <code>{esc(batch_id)}</code> 仍有 <b>{len(still_left)}</b> 个文件未能释放（<code>{esc(str(res.get('outcome', '')))}</code>），已清退手机临时副本 {len(deleted_dev)} 个并将条目退回 <code>pending</code> 待后重传，立即切换下一账号不阻塞。",
+                dedup_key=f"nonblocking_requeue_{batch_id}",
+                cooldown_sec=3600,
             )
 
     def run_forever(self) -> None:

@@ -14,7 +14,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from app.adb_ctrl import AdbController
-from app.cloud_sync import _load_cloud_inventory, import_cloud_inventory, plan_cloud_cleanup
+from app.cloud_sync import (
+    _load_cloud_inventory,
+    import_cloud_inventory,
+    plan_cloud_cleanup,
+    plan_quota_reclaim,
+    requeue_quota_reclaim_items,
+)
 from app.config import AccountProfile, Config
 from app.db import ProgressDB
 
@@ -342,6 +348,19 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                         )
                         resp_payload["cleanup_summary"] = plan_res["summary"]
                         resp_payload["plan"] = json.loads(Path(plan_res["plan_path"]).read_text(encoding="utf-8"))
+                        db_qr = ProgressDB(cfg.db_path)
+                        try:
+                            qr_res = plan_quota_reclaim(
+                                cfg=cfg,
+                                db=db_qr,
+                                acc=acc,
+                                inventory_path=latest_path,
+                                out_dir=cfg.data_dir / "cleanup",
+                            )
+                            resp_payload["reclaim_summary"] = qr_res["summary"]
+                            resp_payload["reclaim_plan"] = qr_res["plan"]
+                        finally:
+                            db_qr.close()
 
                     self._send_json(HTTPStatus.OK, resp_payload)
                 except OverflowError as exc:
@@ -413,6 +432,17 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                         expected_email=acc.google_email,
                     )
                     plan_obj = json.loads(Path(res["plan_path"]).read_text(encoding="utf-8"))
+                    db_qr = ProgressDB(cfg.db_path)
+                    try:
+                        qr_res = plan_quota_reclaim(
+                            cfg=cfg,
+                            db=db_qr,
+                            acc=acc,
+                            inventory_path=inv_path,
+                            out_dir=out_dir,
+                        )
+                    finally:
+                        db_qr.close()
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -424,6 +454,8 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                             "plan_path": res["plan_path"],
                             "report_path": res["report_path"],
                             "plan": plan_obj,
+                            "reclaim_summary": qr_res["summary"],
+                            "reclaim_plan": qr_res["plan"],
                         },
                     )
                 except FileNotFoundError as exc:
@@ -432,6 +464,88 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     log.exception("POST /api/v1/plan-cleanup failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/plan-quota-reclaim":
+                try:
+                    body = self._read_json_body()
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    inv_path = _find_latest_inventory(cfg.data_dir, acc.name)
+                    if inv_path is None:
+                        raise FileNotFoundError(f"No uploaded cloud inventory found for account {acc.name!r}")
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        qr_res = plan_quota_reclaim(
+                            cfg=cfg,
+                            db=db,
+                            acc=acc,
+                            inventory_path=inv_path,
+                            out_dir=cfg.data_dir / "cleanup",
+                        )
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            "inventory_file": inv_path.name,
+                            "summary": qr_res["summary"],
+                            "plan_path": qr_res["plan_path"],
+                            "plan": qr_res["plan"],
+                        },
+                    )
+                except FileNotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/plan-quota-reclaim failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/reclaim-requeue":
+                try:
+                    body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    raw_ids = body.get("item_ids")
+                    if raw_ids is None:
+                        latest_plan = cfg.data_dir / "cleanup" / f"quota_reclaim_plan_{acc.name}_latest.json"
+                        if not latest_plan.is_file():
+                            raise FileNotFoundError(f"No quota reclaim plan found for account {acc.name!r}")
+                        plan_obj = json.loads(latest_plan.read_text(encoding="utf-8"))
+                        raw_ids = plan_obj.get("requeue_item_ids") or []
+                    if not isinstance(raw_ids, list):
+                        raise ValueError("item_ids must be a JSON array of integers")
+                    item_ids = [int(x) for x in raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = requeue_quota_reclaim_items(db, acc, item_ids)
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **res,
+                        },
+                    )
+                except FileNotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/reclaim-requeue failed")
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
                 return
 

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.1.4
-// @description  两步极简操作：① 一键扫描同步（自动识别多账号 /u/N/、更新跳过标记、实时算出待清理项）→ ② 生成复核相册 → 移入 60 天回收站（支持撤销还原，全程免拷文件）。
+// @version      2.2.0
+// @description  极简同步与清理助手：① 一键扫描同步（自动识别多账号 /u/N/、更新跳过、实时算出待清理与可洗配额项）→ ② 清理重复/旧静态图或一键「洗配额」（移旧占空间副本入 60 天回收站并自动排 Pixel 重传免空间原画质，全程免拷文件）。
 // @author       pixel-photo-sync
 // @license      LicenseRef-MITNC-1.0
 // @homepageURL  https://github.com/comicchang/pixel-photo-sync
@@ -399,11 +399,13 @@
     }
 
     if (mode === "album") {
-      if (!window.confirm(`账号：${signedInEmail} (${info.account})\n将 ${info.total} 项加入待删复核相册（不会删除任何照片），继续？`)) {
+      const isReclaim = plan.plan_kind === "quota_reclaim";
+      if (!window.confirm(`账号：${signedInEmail} (${info.account})\n将 ${info.total} 项加入${isReclaim ? "洗配额" : "待删"}复核相册（不会删除任何照片），继续？`)) {
         onProgress(0, "已取消。");
         return false;
       }
-      const albumName = `PixelSync-待删复核-${info.account}-${new Date().toISOString().slice(0, 10)}`;
+      const albumPrefix = isReclaim ? "PixelSync-洗配额复核" : "PixelSync-待删复核";
+      const albumName = `${albumPrefix}-${info.account}-${new Date().toISOString().slice(0, 10)}`;
       onProgress(10, `正在创建相册 "${albumName}"...`);
       const created = await photosRpc("OXvT9d", [albumName, null, 2], 1, 3000);
       const albumKey = created?.[0]?.[0];
@@ -424,10 +426,17 @@
 
     if (mode === "trash" || mode === "restore") {
       const keys = plan.trash_dedup_keys;
+      const isReclaim = plan.plan_kind === "quota_reclaim";
       const label = mode === "trash" ? "移入 60 天回收站" : "从回收站还原";
+      const extraHint =
+        mode === "trash"
+          ? isReclaim
+            ? `\n（均已核验 NAS 只读原片字节存在；旧占空间云端副本进 60 天回收站后，将自动通知群晖排入 Pixel 1 重传免空间原画质版，释放约 ${info.reclaimSize}）`
+            : "\n（进入回收站保留 60 天，随时可点下方撤销还原）"
+          : "";
       if (
         !window.confirm(
-          `账号核对：${signedInEmail} (${info.account})\n确认对这 ${keys.length} 项执行【${label}】？${mode === "trash" ? "\n（进入回收站保留 60 天，随时可点下方撤销还原）" : ""}`
+          `账号核对：${signedInEmail} (${info.account})\n确认对这 ${keys.length} 项执行【${label}】？${extraHint}`
         )
       ) {
         onProgress(0, "已取消。");
@@ -650,6 +659,36 @@
     secondaryLinkRow.append(directTrashLink, openTrashLink);
     cleanupArea.append(primaryCleanBtn, secondaryLinkRow);
 
+    // === QUOTA RECLAIM AREA (1A: NAS-verified pre-Pixel quota reclaim) ===
+    const reclaimArea = document.createElement("div");
+    Object.assign(reclaimArea.style, {
+      display: "none",
+      background: "#2a2233",
+      border: "1px solid #6a3d9a",
+      borderRadius: "8px",
+      padding: "9px 10px",
+      marginBottom: "8px",
+    });
+    const reclaimInfo = document.createElement("div");
+    Object.assign(reclaimInfo.style, {
+      fontSize: "12px",
+      lineHeight: "1.45",
+      color: "#e9d5ff",
+      whiteSpace: "pre-wrap",
+      marginBottom: "7px",
+    });
+    const reclaimTrashBtn = mkBtn("♻️ 一键洗配额：删旧占空间并排 Pixel 重传", "#7b1fa2");
+    const reclaimLinkRow = document.createElement("div");
+    Object.assign(reclaimLinkRow.style, { display: "flex", justifyContent: "space-between", alignItems: "center" });
+    const reclaimAlbumLink = mkLinkBtn("先建洗配额复核相册（不删照片）", "#d7aefb");
+    const reclaimOpenTrashLink = mkLinkBtn("打开回收站查看", "#8ab4f8");
+    reclaimOpenTrashLink.style.display = "none";
+    reclaimOpenTrashLink.addEventListener("click", () => {
+      window.open(`${getUserPrefix() || ""}/trash`, "_blank");
+    });
+    reclaimLinkRow.append(reclaimAlbumLink, reclaimOpenTrashLink);
+    reclaimArea.append(reclaimInfo, reclaimTrashBtn, reclaimLinkRow);
+
     // Undo bar (persisted across reloads for last trashed batch!)
     const undoBtn = mkLinkBtn("", "#fde293");
     undoBtn.style.display = "none";
@@ -706,7 +745,7 @@
     advBody.append(skipQuotaLabel, cachedPlanBtn, dlOnlyBtn, fileInput);
     advDetails.append(advSummary, advBody);
 
-    panel.append(header, settingsBox, statusCard, jumpBtn, scanSyncBtn, resultCard, cleanupArea, undoBtn, barBg, abortBtn, logBox, advDetails);
+    panel.append(header, settingsBox, statusCard, jumpBtn, scanSyncBtn, resultCard, cleanupArea, reclaimArea, undoBtn, barBg, abortBtn, logBox, advDetails);
     root.append(toggleBtn, panel);
     document.body.appendChild(root);
 
@@ -715,6 +754,7 @@
     let apiOnline = false;
     let matchedAccount = null;
     let activePlan = null;
+    let activeReclaimPlan = null;
     let albumCreatedForActivePlan = false;
     let lastTrashedPlan = null;
 
@@ -784,6 +824,28 @@
       updateButtons();
     }
 
+    function renderReclaimPlan(reclaimPlanObj) {
+      if (!reclaimPlanObj || Number(reclaimPlanObj?.summary?.total_to_trash || 0) <= 0) {
+        activeReclaimPlan = null;
+        reclaimArea.style.display = "none";
+        updateButtons();
+        return;
+      }
+      const info = validateCleanupPlan(reclaimPlanObj, getSignedInEmail());
+      activeReclaimPlan = reclaimPlanObj;
+      const sum = reclaimPlanObj.summary || {};
+      reclaimInfo.textContent =
+        `♻️ 发现 ${info.total} 项「占空间」旧原图可洗配额（可省 ${info.reclaimSize}）\n` +
+        `已 100% 核验 NAS 原片字节存在（已推去重 ${sum.already_pushed_sha1_deduped || 0} | 待传同哈希 ${sum.pending_will_sha1_dedup || 0}）。\n` +
+        `点下方按钮将旧副本移入 60 天回收站，并自动排入 Pixel 1 重传免空间原画质版。`;
+      reclaimTrashBtn.textContent = `♻️ 一键洗配额（${info.total} 项 · 省 ${info.reclaimSize}）`;
+      reclaimTrashBtn.style.display = "block";
+      reclaimAlbumLink.style.display = "inline-block";
+      reclaimOpenTrashLink.style.display = "none";
+      reclaimArea.style.display = "block";
+      updateButtons();
+    }
+
     function updateButtons() {
       const canApi = !busy && apiOnline && Boolean(matchedAccount);
       setBtnEnabled(scanSyncBtn, canApi);
@@ -807,6 +869,10 @@
       } else {
         setBtnEnabled(primaryCleanBtn, false);
       }
+
+      const hasReclaim = Boolean(activeReclaimPlan) && Number(activeReclaimPlan?.summary?.total_to_trash || 0) > 0;
+      setBtnEnabled(reclaimTrashBtn, hasReclaim && canApi);
+      reclaimAlbumLink.disabled = busy || !hasReclaim;
       undoBtn.disabled = busy;
     }
 
@@ -955,8 +1021,46 @@
           resultCard.style.color = "#81c995";
           resultCard.textContent = impLine;
         }
-        setProgress(100, "✅ 扫描、跳过同步与最新清理检查全部完成！");
+        renderReclaimPlan(resp.reclaim_plan || null);
+        setProgress(100, "✅ 扫描、跳过同步与最新清理/洗配额检查全部完成！");
         await refreshStatus();
+      });
+    });
+
+    // QUOTA RECLAIM BUTTONS (1A)
+    reclaimTrashBtn.addEventListener("click", () => {
+      if (!activeReclaimPlan || !matchedAccount) return;
+      runGuarded(async () => {
+        const planCopy = activeReclaimPlan;
+        const ok = await runCleanup(planCopy, "trash", setProgress, () => abortFlag);
+        if (!ok) return;
+        const accName = planCopy.account || matchedAccount.name;
+        await gmSet(KEY_LAST_TRASHED_PREFIX + accName, JSON.stringify(planCopy));
+        await loadSavedUndo(accName);
+        setProgress(92, "旧占空间副本已入回收站，正在通知群晖重新排队由 Pixel 1 上传免空间原画质版...");
+        const rq = await apiCall(apiUrl, apiToken, "POST", "/api/v1/reclaim-requeue", {
+          account: accName,
+          google_email: getSignedInEmail(),
+          item_ids: planCopy.requeue_item_ids || [],
+        });
+        activeReclaimPlan = null;
+        reclaimInfo.style.color = "#81c995";
+        reclaimInfo.textContent =
+          `✅ 洗配额已启动！\n` +
+          `• 已移入 60 天回收站：${planCopy.summary?.total_to_trash || 0} 项（释放约 ${fmtSize(planCopy.summary?.reclaim_quota_bytes || 0)}）\n` +
+          `• 群晖已重排队：新入队 ${rq.requeued || 0} 项 + 原待传 ${rq.already_pending || 0} 项，Pixel 1 将自动上传免空间原画质版！`;
+        reclaimTrashBtn.style.display = "none";
+        reclaimAlbumLink.style.display = "none";
+        reclaimOpenTrashLink.style.display = "inline-block";
+        setProgress(100, "✅ 洗配额完成：旧占空间副本已入回收站，群晖已重新排队等待 Pixel 1 重传！");
+        await refreshStatus();
+      });
+    });
+
+    reclaimAlbumLink.addEventListener("click", () => {
+      if (!activeReclaimPlan) return;
+      runGuarded(async () => {
+        await runCleanup(activeReclaimPlan, "album", setProgress, () => abortFlag);
       });
     });
 
@@ -1005,7 +1109,11 @@
           google_email: getSignedInEmail(),
         });
         renderActivePlan(resp.plan, "ℹ️ 基于群晖上次缓存清单（若刚删过照片，请点蓝色按钮重新扫描）：");
-        setProgress(100, `已加载缓存清理计划（${resp.summary?.total_to_trash || 0} 项）。`);
+        renderReclaimPlan(resp.reclaim_plan || null);
+        setProgress(
+          100,
+          `已加载缓存计划（清理 ${resp.summary?.total_to_trash || 0} 项 | 洗配额 ${resp.reclaim_summary?.total_to_trash || 0} 项）。`
+        );
       });
     });
 

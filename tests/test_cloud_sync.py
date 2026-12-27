@@ -2481,6 +2481,136 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(rows["2025/IMG_2001.PNG"][0], "pending")
             db.close()
 
+    def test_nonblocking_cleanup_failure_quarantines_stragglers_and_rotates(self) -> None:
+        """Production ADB mode: cleanup failure NEVER stalls the pipeline or blocks sibling account rotation."""
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc1 = _make_account(root, "alice", uid=0, transport="adb")
+            acc2 = _make_account(root, "bob", uid=10, transport="adb")
+            acc1.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = replace(
+                _make_test_config(root, (acc1, acc2)),
+                test_limit=0,
+                account_turn_hours=12.0,
+                max_stuck_freeup_attempts=6,
+            )
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "2020/IMG_1982.MOV", "video", 190_000, 1584600000.0)
+            disp.db.upsert_discovered("bob", "2026/IMG_9001.JPG", "photo", 1000, 1730000000.0)
+            disp.db.commit()
+
+            id1 = disp.db.conn.execute("SELECT id FROM items WHERE account='alice'").fetchone()["id"]
+            disp.db.create_batch("alice-B900", "alice")
+            disp.db.mark_item_staged(id1, "alice-B900", "IMG_1982_deadbeef.mov", 190_000)
+            disp.db.mark_batch_items_on_device_by_output("alice-B900", ["IMG_1982_deadbeef.mov"])
+            disp.db.update_batch(
+                "alice-B900",
+                status="on_device",
+                item_count=1,
+                total_bytes=190_000,
+                pushed_at=time.time() - 5000,
+                last_freeup_at=time.time() - 5000,
+                freeup_attempts=1,
+            )
+            # Mark alice turn as elapsed -> draining=True -> tight 2-attempt non-blocking cap!
+            disp.db.set_kv("turn_account", "alice")
+            disp.db.set_kv("turn_started_at", str(time.time() - 15 * 3600))
+            disp._last_tx_sample_ts = time.time()
+
+            dev_info = DeviceInfo(
+                serial="S1", state="ready", model="Pixel XL", device="marlin", android_release="10",
+                free_mb=12000, battery_level=100, battery_temp_c=24.0, plugged=True, wifi_connected=True, current_user_id=0,
+            )
+            evicted_calls: list[list[str]] = []
+
+            def fake_delete(serial, sync_dir, names, android_user_id=0):
+                evicted_calls.append(list(names))
+                return list(names), []
+
+            with patch.object(disp.adb, "list_device_sync_files", return_value={"IMG_1982_deadbeef.mov"}), \
+                 patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "nothing_to_free_up", "detail": "blocked"}), \
+                 patch.object(disp.adb, "delete_device_sync_files", side_effect=fake_delete):
+                disp._monitor_on_device_batch("S1", dev_info, acc1, disp.db.get_active_batch())
+
+            # Batch must be finalized (NOT stuck!), item marked failed (NEVER backed_up!), temp evicted, bob ready next!
+            self.assertIsNone(disp.db.get_active_batch())
+            b_row = disp.db.conn.execute("SELECT status FROM batches WHERE batch_id='alice-B900'").fetchone()
+            self.assertEqual(b_row["status"], "completed")
+            i_row = disp.db.conn.execute("SELECT status, error_msg FROM items WHERE id=?", (id1,)).fetchone()
+            self.assertEqual(i_row["status"], "failed")
+            self.assertIn("freeup_failed_quarantined", i_row["error_msg"])
+            self.assertEqual(evicted_calls, [["IMG_1982_deadbeef.mov"]])
+            self.assertEqual(disp._pick_next_account().name, "bob")
+
+            # Residual gate in production ADB mode must evict untracked temp files & return True (never block!)
+            with patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "nothing_to_free_up", "detail": "noop"}), \
+                 patch.object(disp.adb, "list_device_sync_files", return_value={"stray_leftover.mov"}), \
+                 patch.object(disp.adb, "delete_device_sync_files", side_effect=fake_delete):
+                can_proceed = disp._handle_residual_gate("S1", acc1, 1, acc1.device_sync_dir)
+            self.assertTrue(can_proceed)
+            self.assertIn(["stray_leftover.mov"], evicted_calls)
+            disp.db.close()
+
+    def test_plan_quota_reclaim_verifies_nas_disk_and_requeues_safely(self) -> None:
+        """Option 1A: Quota Reclaim strictly verifies NAS :ro disk files, respects dedupKey disjointness, and requeues."""
+        from app.cloud_sync import plan_quota_reclaim, requeue_quota_reclaim_items
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb", google_email="owner@example.com")
+            (acc.source_root / "2024").mkdir(parents=True, exist_ok=True)
+            f_ok = acc.source_root / "2024" / "IMG_8001.JPG"
+            f_ok.write_bytes(b"a" * 2_500_000)
+            f_pend = acc.source_root / "2024" / "IMG_8002.JPG"
+            f_pend.write_bytes(b"b" * 1_800_000)
+            # IMG_8003 is in DB but missing on NAS disk -> MUST NOT be included in reclaim plan!
+            cfg = _make_test_config(root, (acc,))
+            db = ProgressDB(cfg.db_path)
+
+            db.upsert_discovered("alice", "2024/IMG_8001.JPG", "photo", 2_500_000, 1730000100.0)
+            db.upsert_discovered("alice", "2024/IMG_8002.JPG", "photo", 1_800_000, 1730000200.0)
+            db.upsert_discovered("alice", "2024/IMG_8003.JPG", "photo", 1_900_000, 1730000300.0)
+            db.conn.execute("UPDATE items SET status='backed_up' WHERE rel_path='2024/IMG_8001.JPG'")
+            db.commit()
+
+            cloud = {
+                "account": "alice",
+                "google_email": "owner@example.com",
+                "exported_at": _fresh_iso(),
+                "items": [
+                    # 1) Verified backed_up on NAS -> include in reclaim plan + requeue!
+                    {"mediaKey": "mk1", "dedupKey": "dk1", "fileName": "IMG_8001.JPG", "timestamp": 1730000100000, "size": 2_500_000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    # 2) Verified pending on NAS -> include in reclaim plan (already pending)!
+                    {"mediaKey": "mk2", "dedupKey": "dk2", "fileName": "IMG_8002.JPG", "timestamp": 1730000200000, "size": 1_800_000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    # 3) Missing on NAS disk -> fail-closed exclude!
+                    {"mediaKey": "mk3", "dedupKey": "dk3", "fileName": "IMG_8003.JPG", "timestamp": 1730000300000, "size": 1_900_000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    # 4) Cloud-only (not on NAS) -> fail-closed exclude!
+                    {"mediaKey": "mk4", "dedupKey": "dk4", "fileName": "IMG_9999.JPG", "timestamp": 1730000400000, "size": 2_000_000, "isLivePhoto": False, "takesUpSpace": True, "isOriginalQuality": True, "isOwned": True},
+                    # 5) Already free -> exclude!
+                    {"mediaKey": "mk5", "dedupKey": "dk5", "fileName": "IMG_8005.JPG", "timestamp": 1730000500000, "size": 2_000_000, "isLivePhoto": False, "takesUpSpace": False, "isOriginalQuality": True, "isOwned": True},
+                ],
+            }
+            inv = root / "cloud.json"
+            inv.write_text(json.dumps(cloud), encoding="utf-8")
+
+            res = plan_quota_reclaim(cfg, db, acc, inv, root / "cleanup")
+            plan = res["plan"]
+            self.assertEqual(plan["plan_kind"], "quota_reclaim")
+            self.assertEqual(set(plan["trash_media_keys"]), {"mk1", "mk2"})
+            self.assertEqual(plan["summary"]["total_to_trash"], 2)
+            self.assertEqual(plan["summary"]["reclaim_quota_bytes"], 2_500_000 + 1_800_000)
+            self.assertEqual(plan["summary"]["skipped_unverified_nas"], 1)
+            self.assertEqual(plan["summary"]["skipped_no_nas_match"], 1)
+
+            rq = requeue_quota_reclaim_items(db, acc, plan["requeue_item_ids"])
+            self.assertEqual(rq["requeued"], 1)  # IMG_8001 backed_up -> pending
+            self.assertEqual(rq["already_pending"], 1)  # IMG_8002 stays pending
+            st1 = db.conn.execute("SELECT status FROM items WHERE rel_path='2024/IMG_8001.JPG'").fetchone()["status"]
+            self.assertEqual(st1, "pending")
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

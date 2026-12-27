@@ -9,7 +9,12 @@ from pathlib import Path
 import exiftool
 
 from app.adb_ctrl import AdbController
-from app.cloud_sync import import_cloud_inventory, plan_cloud_cleanup
+from app.cloud_sync import (
+    import_cloud_inventory,
+    plan_cloud_cleanup,
+    plan_quota_reclaim,
+    requeue_quota_reclaim_items,
+)
 from app.config import Config
 from app.db import ProgressDB
 from app.muxer_wrap import stage_item
@@ -210,6 +215,15 @@ def main() -> None:
     p_pc.add_argument("--file", required=True)
     p_pc.add_argument("--out-dir", default="/data/cleanup")
 
+    p_qr = sub.add_parser("plan-quota-reclaim", help="Generate NAS-verified Quota Reclaim plan (trash old quota copies -> re-upload via Pixel 1)")
+    p_qr.add_argument("--account", required=True)
+    p_qr.add_argument("--file", default=None)
+    p_qr.add_argument("--out-dir", default="/data/cleanup")
+
+    p_rq = sub.add_parser("requeue-quota", help="Requeue verified NAS items from latest quota reclaim plan back to pending")
+    p_rq.add_argument("--account", required=True)
+    p_rq.add_argument("--plan", default=None)
+
     args = parser.parse_args()
     cfg = Config.from_env()
     db = ProgressDB(cfg.db_path)
@@ -317,6 +331,27 @@ def main() -> None:
                 out_dir=out_path,
                 expected_email=acc.google_email,
             )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.cmd == "plan-quota-reclaim":
+            acc = cfg.get_account(args.account)
+            out_path = Path(args.out_dir)
+            _assert_not_inside_sources(cfg, out_path, block_work_dir=True)
+            inv_file = Path(args.file) if args.file else (cfg.data_dir / f"cloud_inventory_{acc.name}_latest.json")
+            res = plan_quota_reclaim(
+                cfg=cfg,
+                db=db,
+                acc=acc,
+                inventory_path=inv_file,
+                out_dir=out_path,
+            )
+            print(json.dumps({"plan_path": res["plan_path"], "latest_path": res["latest_path"], "summary": res["summary"]}, indent=2, ensure_ascii=False))
+        elif args.cmd == "requeue-quota":
+            acc = cfg.get_account(args.account)
+            plan_file = Path(args.plan) if args.plan else (cfg.data_dir / "cleanup" / f"quota_reclaim_plan_{acc.name}_latest.json")
+            plan_obj = json.loads(plan_file.read_text(encoding="utf-8"))
+            if str(plan_obj.get("account") or "") != acc.name:
+                raise ValueError(f"Plan account mismatch: {plan_obj.get('account')!r} != {acc.name!r}")
+            res = requeue_quota_reclaim_items(db, acc, list(plan_obj.get("requeue_item_ids") or []))
             print(json.dumps(res, indent=2, ensure_ascii=False))
     except (KeyError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

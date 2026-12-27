@@ -459,6 +459,78 @@ class AdbController:
             raise RuntimeError(f"list device files in {sync_dir} failed: {err}")
         return {line.strip() for line in out.splitlines() if line.strip()}
 
+    def delete_device_sync_files(
+        self,
+        serial: str,
+        sync_dir: str,
+        names: list[str],
+        android_user_id: int = 0,
+    ) -> tuple[list[str], list[str]]:
+        """
+        Safely delete ONLY explicitly named temporary copies inside our managed sync_dir (DCIM/PixelSync_*).
+        Never touches NAS sources or other device folders. Used by non-blocking cleanup recovery.
+        Returns (deleted_names, still_present_names).
+        """
+        clean_names: list[str] = []
+        seen: set[str] = set()
+        for raw in names:
+            nm = str(raw or "").strip()
+            if not nm or "/" in nm or "\\" in nm or nm in (".", "..") or nm in seen:
+                continue
+            seen.add(nm)
+            clean_names.append(nm)
+        if not clean_names:
+            return [], []
+
+        rel_path = _mediastore_relative_path(sync_dir)
+        safe_rel = _sql_quote_mediastore(rel_path)
+
+        if android_user_id != 0:
+            for nm in clean_names:
+                safe_nm = _sql_quote_mediastore(nm)
+                where = f"relative_path='{safe_rel}' AND _display_name='{safe_nm}'"
+                ext = Path(nm).suffix.lower()
+                primary_uri = MEDIASTORE_VIDEO_URI if ext in (".mov", ".mp4", ".m4v", ".3gp") else MEDIASTORE_IMAGE_URI
+                for uri in (primary_uri, "content://media/external/file"):
+                    self._shell(
+                        serial,
+                        f"content delete --user {android_user_id} --uri {shlex.quote(uri)} --where {shlex.quote(where)}",
+                        timeout=20,
+                    )
+        else:
+            self._assert_storage_mounted(serial, sync_dir)
+            base = sync_dir.rstrip("/")
+            # Batch shell rm in chunks of 30 to avoid command-line length limits
+            for i in range(0, len(clean_names), 30):
+                chunk = clean_names[i : i + 30]
+                paths_str = " ".join(shlex.quote(f"{base}/{nm}") for nm in chunk)
+                self._shell(serial, f"rm -f {paths_str}", timeout=30)
+            for nm in clean_names:
+                safe_nm = _sql_quote_mediastore(nm)
+                where = f"relative_path='{safe_rel}' AND _display_name='{safe_nm}'"
+                self._shell(
+                    serial,
+                    f"content delete --user 0 --uri content://media/external/file --where {shlex.quote(where)}",
+                    timeout=20,
+                )
+
+        try:
+            remaining_set = self.list_device_sync_files(
+                serial,
+                sync_dir,
+                create_if_missing=False,
+                android_user_id=android_user_id,
+            )
+        except Exception as exc:
+            log.warning("Post-delete device sync listing failed (uid=%d): %s", android_user_id, exc)
+            return [], clean_names
+
+        if remaining_set is None:
+            return [], clean_names
+        deleted = [nm for nm in clean_names if nm not in remaining_set]
+        still_present = [nm for nm in clean_names if nm in remaining_set]
+        return deleted, still_present
+
     def _ensure_mediastore_helper(self, serial: str) -> None:
         if serial in self._helper_ready:
             return

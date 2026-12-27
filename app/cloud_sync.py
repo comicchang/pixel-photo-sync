@@ -849,6 +849,255 @@ def plan_cloud_cleanup(
     }
 
 
+def plan_quota_reclaim(
+    cfg: Config,
+    db: ProgressDB,
+    acc: AccountProfile,
+    inventory_path: Path,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """
+    Build a fail-closed Quota Reclaim ("洗配额") plan for pre-Pixel quota-consuming (`takesUpSpace=True`)
+    cloud copies that cannot be freed by simple Pixel 1 re-upload due to Google Photos SHA-1 deduplication.
+
+    Safety invariants:
+    1) Strict account + google_email + freshness + isOwned === True validation.
+    2) ONLY targets `takesUpSpace=True` items whose exact byte-for-byte original is verified to EXIST ON DISK
+       under NAS `:ro` `acc.source_root` right now (and paired MOV verified if Live Photo).
+    3) NEVER trashes any `dedupKey` shared with non-owned/partner-shared or non-trashed cloud copies.
+    4) Skips items that already have a `takesUpSpace=False, isOriginalQuality=True` copy in cloud
+       (those are handled directly by `plan_cloud_cleanup` without needing re-upload).
+    """
+    inv_meta, cloud_items = _load_cloud_inventory(
+        inventory_path, expected_account=acc.name, expected_email=acc.google_email
+    )
+    extra_protected_dedup_keys: set[str] = set(inv_meta.get("non_owned_dedup_keys") or set())
+
+    free_orig_index: set[tuple[str, int, bool]] = set()
+    for ci in cloud_items:
+        if ci["takesUpSpace"] is False and ci["isOriginalQuality"] is True and ci["stem"] and ci["size"]:
+            free_orig_index.add((ci["stem"], int(ci["size"]), bool(ci["isVideo"])))
+
+    # Index all non-missing local DB rows for this account by canonical stem
+    local_rows = db.conn.execute(
+        "SELECT id, status, rel_path, item_type, has_motion, size, mtime, paired_video_rel, paired_video_size "
+        "FROM items WHERE account=? AND status != 'missing'",
+        (acc.name,),
+    ).fetchall()
+    local_by_stem: dict[str, list[Any]] = defaultdict(list)
+    for row in local_rows:
+        st = extract_canonical_stem(row["rel_path"])
+        if st and st not in GENERIC_FALLBACK_STEMS:
+            local_by_stem[st].append(row)
+
+    def _nas_verified_on_disk(row: Any) -> bool:
+        p = acc.source_root / row["rel_path"]
+        try:
+            st = p.stat()
+            if not p.is_file() or st.st_size != int(row["size"]):
+                return False
+            pv_rel = row["paired_video_rel"]
+            if pv_rel:
+                pv = acc.source_root / pv_rel
+                pv_st = pv.stat()
+                if not pv.is_file() or pv_st.st_size != int(row["paired_video_size"] or 0):
+                    return False
+            return True
+        except OSError:
+            return False
+
+    raw_actions: list[dict[str, Any]] = []
+    trashed_media_keys: set[str] = set()
+    skipped_unverified_nas = 0
+    skipped_already_free_dup = 0
+    skipped_no_nas_match = 0
+
+    for ci in cloud_items:
+        if ci["takesUpSpace"] is not True:
+            continue
+        if not ci["mediaKey"] or not ci["dedupKey"] or not ci["stem"] or not ci["size"]:
+            continue
+        if ci["stem"] in GENERIC_FALLBACK_STEMS:
+            continue
+        if (ci["stem"], int(ci["size"]), bool(ci["isVideo"])) in free_orig_index:
+            skipped_already_free_dup += 1
+            continue
+
+        cands = local_by_stem.get(ci["stem"], [])
+        exact_matches: list[Any] = []
+        for row in cands:
+            local_is_video = row["item_type"] == "video"
+            if ci["isVideo"] != local_is_video:
+                continue
+            r_size = int(row["size"])
+            r_total = r_size + int(row["paired_video_size"] or 0)
+            c_size = int(ci["size"])
+            if r_size == c_size or (ci["isLivePhoto"] and r_total == c_size):
+                exact_matches.append(row)
+
+        if not exact_matches:
+            skipped_no_nas_match += 1
+            continue
+
+        # Pick best timestamp match; fail-closed if multiple ambiguous rows or tiny file with unrelated timestamp
+        chosen = None
+        if ci["timestamp"] is not None:
+            exact_matches.sort(key=lambda r: abs(ci["timestamp"] - float(r["mtime"])))
+            best = exact_matches[0]
+            dt = ci["timestamp"] - float(best["mtime"])
+            if _is_tz_boundary_delta(dt, tol_sec=120.0) or (len(exact_matches) == 1 and int(ci["size"]) >= 50_000):
+                chosen = best
+        elif len(exact_matches) == 1 and int(ci["size"]) >= 50_000:
+            chosen = exact_matches[0]
+
+        if chosen is None:
+            skipped_no_nas_match += 1
+            continue
+
+        if not _nas_verified_on_disk(chosen):
+            skipped_unverified_nas += 1
+            continue
+
+        trashed_media_keys.add(ci["mediaKey"])
+        raw_actions.append(
+            {
+                "reason": "reclaim_quota_nas_verified",
+                "stem": ci["stem"],
+                "nas_item_id": int(chosen["id"]),
+                "nas_rel_path": str(chosen["rel_path"]),
+                "nas_status": str(chosen["status"]),
+                "nas_size": int(chosen["size"]),
+                "trash": {
+                    "mediaKey": ci["mediaKey"],
+                    "dedupKey": ci["dedupKey"],
+                    "fileName": ci["fileName"],
+                    "timestamp": ci["timestamp"],
+                    "size": ci["size"],
+                    "isLivePhoto": ci["isLivePhoto"],
+                    "takesUpSpace": True,
+                    "isOriginalQuality": ci["isOriginalQuality"],
+                },
+            }
+        )
+
+    # Complete library-wide dedupKey disjointness check (never collateral-trash any non-selected or partner-shared copy)
+    protected_dedup_keys = set(extra_protected_dedup_keys)
+    for ci in cloud_items:
+        if ci["mediaKey"] not in trashed_media_keys and ci["dedupKeyNoPad"]:
+            protected_dedup_keys.add(ci["dedupKeyNoPad"])
+
+    seen_trash_dk: set[str] = set()
+    safe_actions: list[dict[str, Any]] = []
+    skipped_dedup_collision = 0
+    for a in raw_actions:
+        dk_nopad = a["trash"]["dedupKey"].rstrip("=")
+        if dk_nopad in protected_dedup_keys or dk_nopad in seen_trash_dk:
+            skipped_dedup_collision += 1
+            continue
+        seen_trash_dk.add(dk_nopad)
+        safe_actions.append(a)
+
+    reclaim_bytes = sum(int(a["trash"].get("size") or 0) for a in safe_actions)
+    trash_media_keys = [a["trash"]["mediaKey"] for a in safe_actions]
+    trash_dedup_keys = [a["trash"]["dedupKey"] for a in safe_actions]
+    requeue_item_ids = sorted({int(a["nas_item_id"]) for a in safe_actions})
+    already_pushed_cnt = sum(1 for a in safe_actions if a["nas_status"] in ("backed_up", "skipped_cloud"))
+    pending_cnt = sum(1 for a in safe_actions if a["nas_status"] == "pending")
+
+    plan_obj: dict[str, Any] = {
+        "plan_kind": "quota_reclaim",
+        "account": acc.name,
+        "google_email": str(inv_meta.get("google_email") or "").strip(),
+        "inventory_exported_at": inv_meta.get("exported_at", ""),
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_epoch": int(time.time()),
+        "max_age_days": 7,
+        "cloud_items_scanned": len(cloud_items),
+        "summary": {
+            "total_to_trash": len(safe_actions),
+            "manual_review_only": skipped_dedup_collision + skipped_unverified_nas,
+            "by_reason": {"reclaim_quota_nas_verified": len(safe_actions)},
+            "total_trash_bytes": reclaim_bytes,
+            "reclaim_quota_bytes": reclaim_bytes,
+            "already_pushed_sha1_deduped": already_pushed_cnt,
+            "pending_will_sha1_dedup": pending_cnt,
+            "skipped_already_free_dup": skipped_already_free_dup,
+            "skipped_unverified_nas": skipped_unverified_nas,
+            "skipped_no_nas_match": skipped_no_nas_match,
+            "skipped_dedup_collision": skipped_dedup_collision,
+            "requeue_item_count": len(requeue_item_ids),
+        },
+        "requeue_item_ids": requeue_item_ids,
+        "trash_media_keys": trash_media_keys,
+        "trash_dedup_keys": trash_dedup_keys,
+        "actions": safe_actions,
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
+    plan_path = out_dir / f"quota_reclaim_plan_{acc.name}_{ts_tag}.json"
+    latest_path = out_dir / f"quota_reclaim_plan_{acc.name}_latest.json"
+    raw_json = json.dumps(plan_obj, indent=2, ensure_ascii=False)
+    for target_p in (plan_path, latest_path):
+        tmp_p = target_p.with_suffix(".json.tmp")
+        tmp_p.write_text(raw_json, encoding="utf-8")
+        os.replace(tmp_p, target_p)
+
+    return {
+        "plan_path": str(plan_path),
+        "latest_path": str(latest_path),
+        "summary": plan_obj["summary"],
+        "plan": plan_obj,
+    }
+
+
+def requeue_quota_reclaim_items(
+    db: ProgressDB,
+    acc: AccountProfile,
+    item_ids: list[int],
+) -> dict[str, int]:
+    """
+    Reset verified local items from backed_up/skipped_cloud/failed back to pending so Pixel 1
+    uploads fresh zero-quota (`takesUpSpace=False`) copies after old cloud copies were trashed.
+    """
+    clean_ids = sorted({int(x) for x in item_ids if isinstance(x, int) and x > 0})
+    if not clean_ids:
+        return {"requeued": 0, "already_pending": 0, "in_flight": 0, "total_requested": 0}
+
+    now = time.time()
+    requeued = 0
+    already_pending = 0
+    in_flight = 0
+    for i in range(0, len(clean_ids), 200):
+        chunk = clean_ids[i : i + 200]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.conn.execute(
+            f"SELECT id, status FROM items WHERE account=? AND id IN ({placeholders})",
+            [acc.name, *chunk],
+        ).fetchall()
+        for r in rows:
+            st = r["status"]
+            if st == "pending":
+                already_pending += 1
+            elif st in ("staged", "on_device"):
+                in_flight += 1
+            elif st in ("backed_up", "skipped_cloud", "failed"):
+                cur = db.conn.execute(
+                    "UPDATE items SET status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
+                    "error_msg='requeued_for_quota_reclaim', updated_at=? "
+                    "WHERE id=? AND account=? AND status IN ('backed_up', 'skipped_cloud', 'failed')",
+                    (now, r["id"], acc.name),
+                )
+                requeued += cur.rowcount
+    db.conn.commit()
+    return {
+        "requeued": requeued,
+        "already_pending": already_pending,
+        "in_flight": in_flight,
+        "total_requested": len(clean_ids),
+    }
+
+
 def _dedup_same_kind(
     items: list[dict[str, Any]],
     stem: str,
