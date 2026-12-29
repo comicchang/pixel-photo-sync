@@ -2283,7 +2283,7 @@ class TestRedTeamRegressions(unittest.TestCase):
             with patch.object(adb, "_ensure_mediastore_helper"), \
                  patch.object(adb, "_shell", return_value=(0, "", "")), \
                  patch.object(adb, "_run", return_value=fake_run_res), \
-                 patch.object(adb, "_shell_stdin", side_effect=fake_stdin), \
+                 patch.object(adb, "_shell_cmd_stdin", side_effect=fake_stdin), \
                  patch.object(adb, "_mediastore_list_published_map", return_value={
                      "a.heic": ("content://media/external/images/media", "101"),
                      "b.jpg": ("content://media/external/images/media", "102"),
@@ -2677,6 +2677,133 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(b_row["item_count"], 1)
             self.assertFalse((acc.staging_dir / "IMG_V1_aa.jpg").exists())
             self.assertTrue((acc.staging_dir / "IMG_S2_bb.jpg").exists())
+            disp.db.close()
+
+    def test_mediastore_batch_push_and_sha256_use_shell_cmd_stdin(self) -> None:
+        """Regression: User 10 batch-write / batch-fix-dates / batch-sha256 MUST pass stdin via _shell_cmd_stdin."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "bob", uid=10, transport="adb")
+            cfg = _make_test_config(root, (acc,))
+            adb = AdbController(cfg)
+            adb._helper_ready.add("S1")
+
+            f1 = root / "a.jpg"
+            f2 = root / "b.jpg"
+            f1.write_bytes(b"hello-world-1")
+            f2.write_bytes(b"hello-world-2")
+            from app.adb_ctrl import sha256_file
+            h1, h2 = sha256_file(f1), sha256_file(f2)
+
+            stdin_calls: list[tuple[str, str]] = []
+
+            def fake_run(args, timeout=30, serial=None, redact_on_error=False, stdin_text=None):
+                cmd_str = " ".join(args)
+                if args[:2] == ["shell", "-T"] and len(args) >= 3:
+                    stdin_calls.append((args[2], stdin_text or ""))
+                    if "batch-write" in args[2]:
+                        return subprocess.CompletedProcess(
+                            args, 0,
+                            stdout=f"OK\ta.jpg\t{f1.stat().st_size}\tcontent://media/external/images/media/101\nOK\tb.jpg\t{f2.stat().st_size}\tcontent://media/external/images/media/102\n",
+                            stderr="",
+                        )
+                    if "batch-fix-dates" in args[2]:
+                        return subprocess.CompletedProcess(args, 0, stdout="OK\ta.jpg\nOK\tb.jpg\n", stderr="")
+                    if "batch-sha256" in args[2]:
+                        return subprocess.CompletedProcess(args, 0, stdout=f"OK\ta.jpg\t{h1}\nOK\tb.jpg\t{h2}\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch.object(adb, "_run", side_effect=fake_run), \
+                 patch.object(adb, "_mediastore_list_published_map", return_value={
+                     "a.jpg": ("content://media/external/images/media", "101"),
+                     "b.jpg": ("content://media/external/images/media", "102"),
+                 }):
+                ok_names, fail_map = adb.push_files_batch(
+                    "S1",
+                    acc.device_sync_dir,
+                    [(f1, "a.jpg"), (f2, "b.jpg")],
+                    android_user_id=10,
+                    chunk_files=25,
+                    account_label="bob",
+                )
+                mismatched = adb.verify_pushed_hashes(
+                    "S1",
+                    acc.device_sync_dir,
+                    {"a.jpg": h1, "b.jpg": h2},
+                    android_user_id=10,
+                )
+
+            self.assertEqual(ok_names, ["a.jpg", "b.jpg"])
+            self.assertEqual(fail_map, {})
+            self.assertEqual(mismatched, [])
+            cmds_seen = [c for c, _ in stdin_calls]
+            self.assertTrue(any("batch-write 10" in c for c in cmds_seen))
+            self.assertTrue(any("batch-fix-dates 10" in c for c in cmds_seen))
+            self.assertTrue(any("batch-sha256 10" in c for c in cmds_seen))
+
+    def test_self_healing_watchdogs_poison_pill_empty_stuck_and_stalled_photos_kick(self) -> None:
+        """Production self-healing: poison-pill push isolation, empty stuck cleanup, ADB heal, and Photos restart."""
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = replace(_make_test_config(root, (acc,)), test_limit=0, max_stuck_freeup_attempts=6)
+            disp = Dispatcher(cfg)
+
+            # 1) ADB offline streak >= 3 triggers self_heal_adb_connection
+            with patch.object(disp.adb, "find_target_device", return_value=(None, "offline", "offline")), \
+                 patch.object(disp.adb, "self_heal_adb_connection") as mock_heal:
+                disp._step()
+                disp._step()
+                self.assertEqual(mock_heal.call_count, 0)
+                disp._step()
+                self.assertEqual(mock_heal.call_count, 1)
+
+            # 2) Poison-pill single file failing 3 times is isolated as `failed`, letting good file succeed!
+            disp.db.upsert_discovered("alice", "2026/good.jpg", "photo", 10, 1730000001.0)
+            disp.db.upsert_discovered("alice", "2026/bad.jpg", "photo", 10, 1730000002.0)
+            disp.db.commit()
+            rows = disp.db.conn.execute("SELECT id, rel_path FROM items ORDER BY id").fetchall()
+            id_good, id_bad = rows[0]["id"], rows[1]["id"]
+            disp.db.create_batch("alice-BP", "alice")
+            disp.db.mark_item_staged(id_good, "alice-BP", "good.jpg", 10)
+            disp.db.mark_item_staged(id_bad, "alice-BP", "bad.jpg", 10)
+            disp.db.update_batch("alice-BP", status="staged", item_count=2, total_bytes=20)
+            (acc.staging_dir / "good.jpg").write_bytes(b"0123456789")
+            (acc.staging_dir / "bad.jpg").write_bytes(b"abcdefghij")
+
+            with patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(disp.adb, "list_device_sync_files", return_value=set()), \
+                 patch.object(disp.adb, "push_files_batch", return_value=(["good.jpg"], {"bad.jpg": "MediaStore rejected corrupt MIME"})), \
+                 patch.object(disp.adb, "verify_pushed_hashes", return_value=[]), \
+                 patch.object(disp.adb, "register_media_batch"), \
+                 patch.object(disp.adb, "nudge_photos_foreground"), \
+                 patch.object(disp.adb, "get_photos_tx_bytes", return_value=0):
+                disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch())
+                disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch())
+                # 3rd attempt isolates bad.jpg -> good.jpg transitions cleanly to on_device!
+                disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch())
+
+            st_bad = disp.db.conn.execute("SELECT status, error_msg FROM items WHERE id=?", (id_bad,)).fetchone()
+            st_good = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (id_good,)).fetchone()
+            self.assertEqual(st_bad["status"], "failed")
+            self.assertIn("poison_pill_isolated", st_bad["error_msg"])
+            self.assertEqual(st_good["status"], "on_device")
+
+            # 3) Stalled Google Photos (nothing_to_free_up on attempt 1 with zero TX) calls restart_photos_and_rescan!
+            disp.db.update_batch("alice-BP", pushed_at=time.time() - 3600, last_freeup_at=time.time() - 3600, freeup_attempts=0)
+            disp._last_tx_sample_ts = time.time()
+            dev_info = DeviceInfo(
+                serial="S1", state="ready", model="Pixel XL", device="marlin", android_release="10",
+                free_mb=12000, battery_level=100, battery_temp_c=24.0, plugged=True, wifi_connected=True, current_user_id=0,
+            )
+            with patch.object(disp.adb, "list_device_sync_files", return_value={"good.jpg"}), \
+                 patch.object(disp.adb, "trigger_native_free_up_space", return_value={"outcome": "nothing_to_free_up", "detail": "stalled"}), \
+                 patch.object(disp.adb, "restart_photos_and_rescan") as mock_kick:
+                disp._monitor_on_device_batch("S1", dev_info, acc, disp.db.get_active_batch())
+            self.assertEqual(mock_kick.call_count, 1)
             disp.db.close()
 
 

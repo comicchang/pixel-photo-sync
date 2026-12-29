@@ -178,6 +178,74 @@ class AdbController:
         err = "" if redact_on_error else res.stderr.strip()
         return res.returncode, out, err
 
+    def _shell_cmd_stdin(
+        self,
+        serial: str,
+        shell_cmd: str,
+        stdin_text: str,
+        timeout: int = 120,
+    ) -> tuple[int, str, str]:
+        """Run a non-secret shell command with structured stdin payload via `adb shell -T <cmd>`."""
+        res = self._run(
+            ["shell", "-T", shell_cmd],
+            timeout=timeout,
+            serial=serial,
+            redact_on_error=False,
+            stdin_text=stdin_text,
+        )
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+    def self_heal_adb_connection(self, restart_server: bool = False) -> None:
+        """Best-effort ADB transport self-healing (reconnect offline; optional local server restart)."""
+        try:
+            self._run(["reconnect", "offline"], timeout=15)
+        except Exception as exc:
+            log.debug("adb reconnect offline failed: %s", exc)
+        if restart_server and not self.cfg.adb_server_socket:
+            try:
+                log.warning("Self-healing local ADB server (kill-server -> start-server)...")
+                self._run(["kill-server"], timeout=15)
+                time.sleep(1.0)
+                self._run(["start-server"], timeout=20)
+            except Exception as exc:
+                log.warning("ADB server restart failed: %s", exc)
+
+    def ensure_wifi_enabled(self, serial: str) -> None:
+        """Best-effort self-healing when Pixel 1 Wi-Fi drops transiently."""
+        try:
+            self._shell(serial, "svc wifi enable", timeout=15)
+        except Exception as exc:
+            log.debug("svc wifi enable failed: %s", exc)
+
+    def cleanup_device_temp_files(self, serial: str) -> None:
+        """Remove orphaned /data/local/tmp/.pixel_sync_* transfer leftovers when no push is active."""
+        try:
+            self._shell(serial, "rm -rf /data/local/tmp/.pixel_sync_*", timeout=20)
+        except Exception as exc:
+            log.debug("cleanup_device_temp_files failed: %s", exc)
+
+    def restart_photos_and_rescan(
+        self,
+        serial: str,
+        acc: AccountProfile,
+        remaining_names: list[str] | None = None,
+    ) -> None:
+        """Self-heal a silently stalled Google Photos backup queue by restarting Photos and nudging MediaScanner."""
+        try:
+            self._shell(serial, f"am force-stop --user {acc.android_user_id} {PHOTOS_PKG}", timeout=15)
+            if remaining_names:
+                self.register_media_batch(
+                    serial,
+                    acc.device_sync_dir,
+                    remaining_names[:50],
+                    android_user_id=acc.android_user_id,
+                )
+            time.sleep(1.5)
+            self._launch_app(serial, PHOTOS_PKG, android_user_id=acc.android_user_id, clear_task=True)
+            log.info("[%s] Self-healed stalled Google Photos app (force-stop + rescan + relaunch).", acc.name)
+        except Exception as exc:
+            log.warning("[%s] restart_photos_and_rescan failed: %s", acc.name, exc)
+
     def ensure_wireless_if_configured(self) -> None:
         if self.cfg.adb_device_serial and ":" in self.cfg.adb_device_serial:
             self._run(["connect", self.cfg.adb_device_serial], timeout=10)
@@ -308,22 +376,27 @@ class AdbController:
         level = -1
         temp_c = -1.0
         plugged = False
-        _, bat_out, _ = self._shell(serial, "dumpsys battery")
-        for line in bat_out.splitlines():
-            s = line.strip()
-            if s.startswith("level:"):
-                try:
-                    level = int(s.split(":", 1)[1].strip())
-                except ValueError:
-                    pass
-            elif s.startswith("temperature:"):
-                try:
-                    temp_c = int(s.split(":", 1)[1].strip()) / 10.0
-                except ValueError:
-                    pass
-            elif s.startswith(("AC powered:", "USB powered:", "Wireless powered:")):
-                if s.split(":", 1)[1].strip().lower() == "true":
-                    plugged = True
+        for bat_try in range(2):
+            _, bat_out, _ = self._shell(serial, "dumpsys battery")
+            for line in bat_out.splitlines():
+                s = line.strip()
+                if s.startswith("level:"):
+                    try:
+                        level = int(s.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+                elif s.startswith("temperature:"):
+                    try:
+                        temp_c = int(s.split(":", 1)[1].strip()) / 10.0
+                    except ValueError:
+                        pass
+                elif s.startswith(("AC powered:", "USB powered:", "Wireless powered:")):
+                    if s.split(":", 1)[1].strip().lower() == "true":
+                        plugged = True
+            if temp_c >= 0:
+                break
+            if bat_try == 0:
+                time.sleep(0.8)
 
         _, route_out, _ = self._shell(
             serial, "ip route get 8.8.8.8 2>/dev/null || dumpsys wifi | grep -m1 'mNetworkInfo'"
@@ -834,7 +907,7 @@ class AdbController:
                         )
                         meta_by_name[rname] = (sz, mtime_sec, mtime_ms)
 
-                    rc_bw, out_bw, err_bw = self._shell_stdin(
+                    rc_bw, out_bw, err_bw = self._shell_cmd_stdin(
                         serial,
                         f"CLASSPATH={shlex.quote(MEDIASTORE_HELPER_REMOTE)} app_process /system/bin MediaStoreIO batch-write {android_user_id}",
                         stdin_text="\n".join(manifest_lines) + "\n",
@@ -876,7 +949,7 @@ class AdbController:
                                 for rn, uri in chunk_ok_uris
                                 if rn in meta_by_name
                             ]
-                            self._shell_stdin(
+                            self._shell_cmd_stdin(
                                 serial,
                                 f"CLASSPATH={shlex.quote(MEDIASTORE_HELPER_REMOTE)} app_process /system/bin MediaStoreIO batch-fix-dates {android_user_id}",
                                 stdin_text="\n".join(fix_lines) + "\n",
@@ -1024,7 +1097,7 @@ class AdbController:
                 for i in range(0, len(present_items), 200):
                     chunk = present_items[i : i + 200]
                     manifest = "\n".join(f"{nm}\t{u}" for nm, u, _ in chunk) + "\n"
-                    rc, out, err = self._shell_stdin(
+                    rc, out, err = self._shell_cmd_stdin(
                         serial,
                         f"CLASSPATH={shlex.quote(MEDIASTORE_HELPER_REMOTE)} app_process /system/bin MediaStoreIO batch-sha256 {android_user_id}",
                         stdin_text=manifest,
@@ -1290,12 +1363,16 @@ class AdbController:
         retries: int = 3,
         delay_sec: float = 1.5,
     ) -> ET.Element | None:
-        """Retry transient uiautomator dump misses during Android screen animations while staying fail-closed."""
+        """Retry transient uiautomator dump misses; clears wedged uiautomator processes between retries."""
         for attempt in range(max(1, retries)):
             root = self._dump_ui_xml(serial, save_to)
             if root is not None:
                 return root
             if attempt + 1 < retries:
+                try:
+                    self._shell(serial, "pkill -f uiautomator 2>/dev/null || true", timeout=10)
+                except Exception:
+                    pass
                 time.sleep(delay_sec)
         return None
 

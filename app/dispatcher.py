@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import shutil
 import signal
 import sys
 import threading
@@ -154,10 +155,38 @@ class Dispatcher:
         self._pin_fail_streak: dict[str, int] = {}
         self._residual_freeup_ts: dict[str, float] = {}
         self._push_fail_streak: dict[str, int] = {}
+        self._item_push_fails: dict[int, int] = {}
+        self._adb_unavail_streak = 0
+        self._last_adb_heal_ts = 0.0
+        self._wifi_down_streak = 0
+        self._last_wifi_heal_ts = 0.0
+        self._dir_unavail_streak: dict[str, int] = {}
+        self._last_work_gc_ts = 0.0
 
     def stop(self, *_args: object) -> None:
         log.info("Received stop signal, shutting down cleanly...")
         self.running = False
+
+    def _gc_stale_work_dirs(self, max_age_sec: float = 7200.0) -> None:
+        """Self-healing GC: prune orphaned /work/mux_* temp dirs older than max_age_sec left by SIGKILL/OOM."""
+        now = time.time()
+        if not self.cfg.work_dir.is_dir():
+            return
+        removed = 0
+        for p in self.cfg.work_dir.iterdir():
+            if not p.name.startswith("mux_"):
+                continue
+            try:
+                if (now - p.stat().st_mtime) >= max_age_sec:
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        p.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+        if removed:
+            log.info("Self-healing GC removed %d stale /work/mux_* temp dir(s).", removed)
 
     def _cleanup_hidden_staging_tmps(self, staging_dir: Path) -> None:
         """Remove hidden `.*.tmp` files left behind if killed before two-phase os.replace."""
@@ -503,9 +532,17 @@ class Dispatcher:
         et_pool: list[object] = []
         et_lock = threading.Lock()
 
-        def _get_thread_et():
+        def _get_thread_et(force_new: bool = False):
             et = getattr(tls, "et", None)
-            if et is None:
+            if force_new and et is not None:
+                try:
+                    if hasattr(et, "terminate"):
+                        et.terminate()
+                except Exception:
+                    pass
+                et = None
+                tls.et = None
+            if et is None or (hasattr(et, "running") and not et.running):
                 et = exiftool.ExifToolHelper()
                 if hasattr(et, "__enter__"):
                     et.__enter__()
@@ -515,21 +552,26 @@ class Dispatcher:
             return et
 
         def _stage_one(row: object) -> tuple[object, tuple[str, int, dict] | None, Exception | None]:
-            try:
-                et = _get_thread_et()
-                res_t = stage_item(
-                    et=et,
-                    source_root=acc.source_root,
-                    work_dir=self.cfg.work_dir,
-                    staging_dir=acc.staging_dir,
-                    item_type=row["item_type"],
-                    rel_path=row["rel_path"],
-                    paired_video_rel=row["paired_video_rel"],
-                    defer_publish=True,
-                )
-                return row, res_t, None
-            except Exception as exc:
-                return row, None, exc
+            for attempt in range(2):
+                try:
+                    et = _get_thread_et(force_new=(attempt > 0))
+                    res_t = stage_item(
+                        et=et,
+                        source_root=acc.source_root,
+                        work_dir=self.cfg.work_dir,
+                        staging_dir=acc.staging_dir,
+                        item_type=row["item_type"],
+                        rel_path=row["rel_path"],
+                        paired_video_rel=row["paired_video_rel"],
+                        defer_publish=True,
+                    )
+                    return row, res_t, None
+                except Exception as exc:
+                    if attempt == 0 and ("exiftool" in str(exc).lower() or "broken pipe" in str(exc).lower()):
+                        log.warning("[%s] ExifTool worker hiccup on %s (%s); respawning worker and retrying once.", acc.name, row["rel_path"], exc)
+                        continue
+                    return row, None, exc
+            return row, None, RuntimeError("stage_one exhausted retries")
 
         wave_size = max(workers * 4, 8)
         try:
@@ -726,8 +768,21 @@ class Dispatcher:
             elif state == "model_mismatch":
                 log.warning("ADB device model mismatch: %s", detail)
             else:
-                log.info("Waiting for Pixel 1 USB ADB (%s): %s", state, detail)
+                self._adb_unavail_streak += 1
+                log.info("Waiting for Pixel 1 USB ADB (%s, streak=%d): %s", state, self._adb_unavail_streak, detail)
+                now_h = time.time()
+                if self._adb_unavail_streak >= 3 and (now_h - self._last_adb_heal_ts) >= 300:
+                    self._last_adb_heal_ts = now_h
+                    self.adb.self_heal_adb_connection(restart_server=(self._adb_unavail_streak >= 10))
             return
+        self._adb_unavail_streak = 0
+
+        now_gc = time.time()
+        if (now_gc - self._last_work_gc_ts) >= 21600 and (active is None or active["status"] not in ("preparing", "pushing")):
+            self._last_work_gc_ts = now_gc
+            self._gc_stale_work_dirs()
+            if active is None:
+                self.adb.cleanup_device_temp_files(serial)
 
         info = self.adb.get_device_info(serial)
         log.info(
@@ -800,6 +855,16 @@ class Dispatcher:
                             self._push_batch_via_adb(serial, acc, active)
                 elif on_dev_left:
                     self._monitor_on_device_batch(serial, info, acc, active)
+                elif self.cfg.test_limit == 0:
+                    backed_up_items = self.db.get_batch_items(active["batch_id"], statuses=("backed_up",))
+                    if backed_up_items:
+                        log.warning("[%s] Self-healing empty stuck batch %s (%d backed_up) -> finalize.", acc.name, active["batch_id"], len(backed_up_items))
+                        self._finalize_batch(acc, active["batch_id"], "self_healed_empty_stuck", serial=serial)
+                    else:
+                        log.warning("[%s] Self-healing empty stuck batch %s (0 items) -> abandon.", acc.name, active["batch_id"])
+                        self.db.abandon_batch(active["batch_id"], reason="self_healed_empty_stuck_batch")
+                        self._clear_turn_if_account(acc.name)
+                        self.db.set_kv("last_served_account", acc.name)
                 else:
                     log.error("[%s] Stuck batch %s has 0 staged and 0 on_device items; awaiting operator abandon-batch.", acc.name, active["batch_id"])
             elif active["status"] == "on_device":
@@ -889,13 +954,38 @@ class Dispatcher:
                     self._handle_profile_error(next_acc, res_ls["outcome"])
             else:
                 log.warning("[%s] Pixel 1 free space still low (%d MB); rotating account while freeup cooldown active.", next_acc.name, info.free_mb)
-            self.notifier.send(
-                f"💾 <b>Pixel Photo Sync [{esc(next_acc.name)}]</b>：Pixel 1 剩余空间不足（当前 {info.free_mb} MB，底线 {self.cfg.min_device_free_mb} MB），已触发原生释放空间，暂缓新批次。",
-                dedup_key="low_device_space",
-                cooldown_sec=3600,
-            )
-            self.db.set_kv("last_served_account", next_acc.name)
-            return
+            if self.cfg.test_limit == 0:
+                # Self-heal low space: clean orphaned /data/local/tmp transfer leftovers & untracked PixelSync_* copies
+                self.adb.cleanup_device_temp_files(serial)
+                for candidate_acc in self.cfg.enabled_accounts():
+                    if candidate_acc.transport != "adb":
+                        continue
+                    rem_tmp = self.adb.list_device_sync_files(
+                        serial,
+                        candidate_acc.device_sync_dir,
+                        create_if_missing=False,
+                        android_user_id=candidate_acc.android_user_id,
+                    )
+                    if rem_tmp:
+                        self.adb.delete_device_sync_files(
+                            serial,
+                            candidate_acc.device_sync_dir,
+                            sorted(rem_tmp),
+                            android_user_id=candidate_acc.android_user_id,
+                        )
+                reprobe = self.adb.get_device_info(serial)
+                if reprobe.free_mb - self.cfg.min_device_free_mb >= 256:
+                    log.info("[%s] Self-healed low Pixel 1 storage (%d MB -> %d MB); continuing immediately.", next_acc.name, info.free_mb, reprobe.free_mb)
+                    info = reprobe
+                    avail_budget_mb = info.free_mb - self.cfg.min_device_free_mb
+            if avail_budget_mb < 256:
+                self.notifier.send(
+                    f"💾 <b>Pixel Photo Sync [{esc(next_acc.name)}]</b>：Pixel 1 剩余空间不足（当前 {info.free_mb} MB，底线 {self.cfg.min_device_free_mb} MB），已触发原生释放空间，暂缓新批次。",
+                    dedup_key="low_device_space",
+                    cooldown_sec=3600,
+                )
+                self.db.set_kv("last_served_account", next_acc.name)
+                return
         avail_budget_bytes = avail_budget_mb * 1024 * 1024
         dynamic_max_bytes = min(self.cfg.batch_max_bytes, avail_budget_bytes)
 
@@ -983,6 +1073,7 @@ class Dispatcher:
             else:
                 to_push.append((row, local_file, out_name))
 
+        row_by_out = {r["output_name"]: r for r in items if r["output_name"]}
         use_batch_push = len(to_push) > 1 and ("push_file" not in self.adb.__dict__)
         if use_batch_push:
             try:
@@ -997,44 +1088,70 @@ class Dispatcher:
             except Exception as exc:
                 ok_names, fail_map = [], {to_push[0][2]: str(exc)}
             if fail_map:
-                first_name, first_err = next(iter(fail_map.items()))
-                fails = self._push_fail_streak.get(batch_id, 0) + 1
-                self._push_fail_streak[batch_id] = fails
-                log.error(
-                    "[%s] Batch push error (%d failed, first=%s, streak=%d): %s",
-                    acc.name,
-                    len(fail_map),
-                    first_name,
-                    fails,
-                    first_err,
-                )
-                if fails >= 5:
-                    if is_refill:
-                        log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
-                        self._push_fail_streak.pop(batch_id, None)
-                    elif self.cfg.test_limit == 0:
-                        log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
-                        self._push_fail_streak.pop(batch_id, None)
-                        _remove_staging_files(acc.staging_dir, [r["output_name"] for r in items if r["output_name"]])
-                        self.db.abandon_batch(batch_id, reason=_scrub_pin_text(f"adb_push_failed_nonblocking({fails}): {first_err[:120]}", self.cfg))
-                        self._clear_turn_if_account(acc.name)
-                        self.db.set_kv("last_served_account", acc.name)
-                    else:
-                        self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {first_err[:120]}", self.cfg))
-                    self.notifier.send(
-                        f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] ADB 推送连续失败</b>\n"
-                        f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(first_name)}</code> 连续失败 {fails} 次：<code>{esc(first_err[:180])}</code>。",
-                        dedup_key=f"push_stuck_{batch_id}",
-                        cooldown_sec=3600,
+                # Poison-pill isolation (production mode): if a small subset of specific files repeatedly fails
+                # while USB transport is healthy (other files succeeded or non-transport error), isolate ONLY those
+                # files as `failed` so they never trap the entire 5 GB batch in an infinite retry loop!
+                isolated_any = False
+                if self.cfg.test_limit == 0 and len(fail_map) <= 5:
+                    for fname, ferr in list(fail_map.items()):
+                        low_err = ferr.lower()
+                        if any(k in low_err for k in ("device offline", "not found", "closed", "no space left", "protocol fault")):
+                            continue
+                        row_obj = row_by_out.get(fname)
+                        if row_obj is None:
+                            continue
+                        rid = int(row_obj["id"])
+                        icnt = self._item_push_fails.get(rid, 0) + 1
+                        self._item_push_fails[rid] = icnt
+                        if icnt >= 3:
+                            self._item_push_fails.pop(rid, None)
+                            self.db.mark_item_failed(rid, _scrub_pin_text(f"adb_push_poison_pill_isolated({icnt}): {ferr[:140]}", self.cfg), batch_id=batch_id)
+                            _remove_staging_files(acc.staging_dir, [fname])
+                            fail_map.pop(fname, None)
+                            isolated_any = True
+                            log.warning("[%s] Isolated poison-pill push item %s after %d failures; continuing batch.", acc.name, fname, icnt)
+                if fail_map:
+                    first_name, first_err = next(iter(fail_map.items()))
+                    fails = self._push_fail_streak.get(batch_id, 0) + 1
+                    self._push_fail_streak[batch_id] = fails
+                    log.error(
+                        "[%s] Batch push error (%d failed, first=%s, streak=%d): %s",
+                        acc.name,
+                        len(fail_map),
+                        first_name,
+                        fails,
+                        first_err,
                     )
-                return
+                    if fails >= 5:
+                        if is_refill:
+                            log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
+                            self._push_fail_streak.pop(batch_id, None)
+                        elif self.cfg.test_limit == 0:
+                            log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
+                            self._push_fail_streak.pop(batch_id, None)
+                            _remove_staging_files(acc.staging_dir, [r["output_name"] for r in items if r["output_name"]])
+                            self.db.abandon_batch(batch_id, reason=_scrub_pin_text(f"adb_push_failed_nonblocking({fails}): {first_err[:120]}", self.cfg))
+                            self._clear_turn_if_account(acc.name)
+                            self.db.set_kv("last_served_account", acc.name)
+                        else:
+                            self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {first_err[:120]}", self.cfg))
+                        self.notifier.send(
+                            f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] ADB 推送连续失败</b>\n"
+                            f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(first_name)}</code> 连续失败 {fails} 次：<code>{esc(first_err[:180])}</code>。",
+                            dedup_key=f"push_stuck_{batch_id}",
+                            cooldown_sec=3600,
+                        )
+                    return
+                if isolated_any:
+                    self._push_fail_streak.pop(batch_id, None)
             ok_set = set(ok_names)
-            for _, local_file, out_name in to_push:
+            for row_obj, local_file, out_name in to_push:
                 if out_name in ok_set:
+                    self._item_push_fails.pop(int(row_obj["id"]), None)
                     pushed_names.append(out_name)
                     expected_hashes[out_name] = sha256_file(local_file)
         else:
-            for _, local_file, out_name in to_push:
+            for row_obj, local_file, out_name in to_push:
                 if not self.running:
                     return
                 try:
@@ -1046,6 +1163,18 @@ class Dispatcher:
                         android_user_id=acc.android_user_id,
                     )
                 except Exception as exc:
+                    err_s = str(exc)
+                    low_err = err_s.lower()
+                    if self.cfg.test_limit == 0 and not any(k in low_err for k in ("device offline", "not found", "closed", "no space left", "protocol fault")):
+                        rid = int(row_obj["id"])
+                        icnt = self._item_push_fails.get(rid, 0) + 1
+                        self._item_push_fails[rid] = icnt
+                        if icnt >= 3:
+                            self._item_push_fails.pop(rid, None)
+                            self.db.mark_item_failed(rid, _scrub_pin_text(f"adb_push_poison_pill_isolated({icnt}): {err_s[:140]}", self.cfg), batch_id=batch_id)
+                            _remove_staging_files(acc.staging_dir, [out_name])
+                            log.warning("[%s] Isolated poison-pill push item %s after %d failures; continuing batch.", acc.name, out_name, icnt)
+                            continue
                     fails = self._push_fail_streak.get(batch_id, 0) + 1
                     self._push_fail_streak[batch_id] = fails
                     log.error("[%s] Push error for %s (streak=%d): %s", acc.name, out_name, fails, exc)
@@ -1057,18 +1186,19 @@ class Dispatcher:
                             log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
                             self._push_fail_streak.pop(batch_id, None)
                             _remove_staging_files(acc.staging_dir, [r["output_name"] for r in items if r["output_name"]])
-                            self.db.abandon_batch(batch_id, reason=_scrub_pin_text(f"adb_push_failed_nonblocking({fails}): {str(exc)[:120]}", self.cfg))
+                            self.db.abandon_batch(batch_id, reason=_scrub_pin_text(f"adb_push_failed_nonblocking({fails}): {err_s[:120]}", self.cfg))
                             self._clear_turn_if_account(acc.name)
                             self.db.set_kv("last_served_account", acc.name)
                         else:
-                            self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {str(exc)[:120]}", self.cfg))
+                            self.db.update_batch(batch_id, status="stuck", note=_scrub_pin_text(f"adb_push_failed({fails}): {err_s[:120]}", self.cfg))
                         self.notifier.send(
                             f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] ADB 推送连续失败</b>\n"
-                            f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(out_name)}</code> 连续失败 {fails} 次：<code>{esc(str(exc)[:180])}</code>。",
+                            f"批次 <code>{esc(batch_id)}</code> 推送 <code>{esc(out_name)}</code> 连续失败 {fails} 次：<code>{esc(err_s[:180])}</code>。",
                             dedup_key=f"push_stuck_{batch_id}",
                             cooldown_sec=3600,
                         )
                     return
+                self._item_push_fails.pop(int(row_obj["id"]), None)
                 pushed_names.append(out_name)
                 expected_hashes[out_name] = sha256_file(local_file)
 
@@ -1359,6 +1489,12 @@ class Dispatcher:
                 log.warning("[%s] Recovering crash-split batch %s with %d backed_up items -> finalize.", acc.name, batch_id, len(backed_up_items))
                 self._finalize_batch(acc, batch_id, "recovered_cleared", serial=serial)
                 return
+            if self.cfg.test_limit == 0 and not staged_left:
+                log.warning("[%s] Self-healing empty on_device batch %s (0 items) -> abandon.", acc.name, batch_id)
+                self.db.abandon_batch(batch_id, reason="self_healed_empty_on_device_batch")
+                self._clear_turn_if_account(acc.name)
+                self.db.set_kv("last_served_account", acc.name)
+                return
             log.error("[%s] Batch %s entered monitor with 0 on_device items; refusing false cleared completion!", acc.name, batch_id)
             return
 
@@ -1370,13 +1506,19 @@ class Dispatcher:
 
         present_files = self._get_remaining_output_names(serial, acc)
         if present_files is None:
-            log.error("[%s] Batch %s: target directory unavailable/unmounted; refusing fail-open backed_up!", acc.name, batch_id)
+            streak = self._dir_unavail_streak.get(batch_id, 0) + 1
+            self._dir_unavail_streak[batch_id] = streak
+            log.error("[%s] Batch %s: target directory unavailable/unmounted (streak=%d); refusing fail-open backed_up!", acc.name, batch_id, streak)
+            if acc.transport == "adb" and streak >= 2:
+                log.info("[%s] Self-healing unavailable device storage/MediaStore by re-activating profile...", acc.name)
+                self.adb.ensure_profile_active(serial, acc)
             self.notifier.send(
                 f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 存储目录异常</b>：批次 <code>{esc(batch_id)}</code> 监控目录不可访问，已拒绝误标已完成，请检查设备/挂载。",
                 dedup_key=f"dir_missing_{batch_id}",
                 cooldown_sec=14400,
             )
             return
+        self._dir_unavail_streak.pop(batch_id, None)
 
         pushed_at = float(batch_row["pushed_at"] or now)
         # Bounded authorization window: ONLY accept vanished files as backed_up within FREEUP_AUTH_WINDOW_SEC
@@ -1479,13 +1621,19 @@ class Dispatcher:
             log.info("[%s] Sticky turn elapsed (%s); draining remaining %d item(s) before rotating accounts.", acc.name, drain_reason, len(remaining_items))
 
         if not info.wifi_connected:
-            log.warning("[%s] Pixel 1 has no active network/Wi-Fi; waiting...", acc.name)
+            self._wifi_down_streak += 1
+            log.warning("[%s] Pixel 1 has no active network/Wi-Fi (streak=%d); waiting...", acc.name, self._wifi_down_streak)
+            if self._wifi_down_streak >= 2 and (now - self._last_wifi_heal_ts) >= 300:
+                self._last_wifi_heal_ts = now
+                log.info("[%s] Self-healing Pixel 1 Wi-Fi via svc wifi enable...", acc.name)
+                self.adb.ensure_wifi_enabled(serial)
             self.notifier.send(
-                "📶 <b>Pixel Photo Sync</b>：检测到 Pixel 1 当前未连接 Wi-Fi/网络，暂停释放空间等待网络恢复。",
+                "📶 <b>Pixel Photo Sync</b>：检测到 Pixel 1 当前未连接 Wi-Fi/网络，已尝试自动重连并暂停释放空间等待网络恢复。",
                 dedup_key="no_wifi",
                 cooldown_sec=14400,
             )
             return
+        self._wifi_down_streak = 0
 
         if now - pushed_at < self.cfg.min_wait_after_push_sec:
             return
@@ -1604,9 +1752,10 @@ class Dispatcher:
             self.db.update_batch(batch_id, last_freeup_at=now, freeup_executed_at=None, note=f"{res['outcome']}:post_list_unavailable")
             return
 
+        was_tx_active = self._tx_active_since_freeup
         if freeup_confirmed and total_cleared_now > 0:
             attempts = 0
-        elif res["outcome"] == "nothing_to_free_up" and self._tx_active_since_freeup:
+        elif res["outcome"] == "nothing_to_free_up" and was_tx_active:
             log.info("[%s] Free up space reported nothing ready while upload TX was active; keeping attempts=%d.", acc.name, attempts)
         else:
             attempts += 1
@@ -1631,6 +1780,22 @@ class Dispatcher:
         if self.cfg.test_limit == 0 and acc.transport == "adb" and attempts >= eff_max_attempts:
             self._release_cleanup_failed_batch(serial, acc, batch_id, still_left, res, draining=draining)
             return
+
+        # Self-heal stalled Google Photos backup queue: if Free up space found nothing ready with zero TX,
+        # restart Google Photos and nudge MediaScanner on remaining files so stalled uploads resume!
+        if (
+            self.cfg.test_limit == 0
+            and acc.transport == "adb"
+            and not was_tx_active
+            and attempts == 1
+            and total_cleared_now == 0
+            and res["outcome"] == "nothing_to_free_up"
+        ):
+            self.adb.restart_photos_and_rescan(
+                serial,
+                acc,
+                remaining_names=[r["output_name"] for r in still_left if r["output_name"]],
+            )
 
         still_bytes = sum(int(r["output_size"] or 0) for r in still_left)
         new_status = "stuck" if attempts >= self.cfg.max_stuck_freeup_attempts else "on_device"
