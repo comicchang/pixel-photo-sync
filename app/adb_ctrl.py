@@ -887,10 +887,19 @@ class AdbController:
             rel_path = _mediastore_relative_path(sync_dir)
             tmp_dir = f"/data/local/tmp/pps_xfer_{os.getpid()}"
             for chunk in chunks:
+                live_chunk: list[tuple[Path, str]] = []
+                for lp, rname in chunk:
+                    if not lp.is_file():
+                        failed[rname] = "staging_file_missing"
+                    else:
+                        live_chunk.append((lp, rname))
+                if not live_chunk:
+                    done_files += len(chunk)
+                    continue
                 self._shell(serial, f"rm -rf {shlex.quote(tmp_dir)} && mkdir -p {shlex.quote(tmp_dir)}", timeout=20)
                 try:
                     # 1) Push entire chunk in one USB burst (filenames in staging are already flat unique output_names)
-                    local_args = [str(lp) for lp, _ in chunk]
+                    local_args = [str(lp) for lp, _ in live_chunk]
                     res_p = self._run(["push", *local_args, f"{tmp_dir}/"], timeout=600, serial=serial)
                     if res_p.returncode != 0:
                         raise RuntimeError(f"chunk adb push failed: {res_p.stderr.strip() or res_p.stdout.strip()}")
@@ -898,7 +907,7 @@ class AdbController:
                     # 2) Build TSV manifest for single-JVM MediaStoreIO batch-write
                     manifest_lines: list[str] = []
                     meta_by_name: dict[str, tuple[int, int, int]] = {}
-                    for lp, rname in chunk:
+                    for lp, rname in live_chunk:
                         st = lp.stat()
                         sz = st.st_size
                         mtime_sec = int(st.st_mtime)
@@ -934,7 +943,7 @@ class AdbController:
                             rname = parts[1]
                             seen_names.add(rname)
                             failed[rname] = parts[2]
-                    for _, rname in chunk:
+                    for _, rname in live_chunk:
                         if rname not in seen_names:
                             failed[rname] = f"missing batch-write status (rc={rc_bw})"
 
@@ -997,16 +1006,25 @@ class AdbController:
         self._shell(serial, f"rm -rf {shlex.quote(sync_dir)}/.pps_tmp_*", timeout=20)
         tmp_dir = f"{sync_dir}/.pps_tmp_{os.getpid()}"
         for chunk in chunks:
+            live_chunk_u0: list[tuple[Path, str]] = []
+            for lp, rname in chunk:
+                if not lp.is_file():
+                    failed[rname] = "staging_file_missing"
+                else:
+                    live_chunk_u0.append((lp, rname))
+            if not live_chunk_u0:
+                done_files += len(chunk)
+                continue
             self._shell(serial, f"rm -rf {shlex.quote(tmp_dir)} && mkdir -p {shlex.quote(tmp_dir)}", timeout=20)
             try:
-                local_args = [str(lp) for lp, _ in chunk]
+                local_args = [str(lp) for lp, _ in live_chunk_u0]
                 res_p = self._run(["push", *local_args, f"{tmp_dir}/"], timeout=600, serial=serial)
                 if res_p.returncode != 0:
                     raise RuntimeError(f"chunk adb push failed: {res_p.stderr.strip() or res_p.stdout.strip()}")
 
                 script_lines: list[str] = []
                 size_by_name: dict[str, int] = {}
-                for lp, rname in chunk:
+                for lp, rname in live_chunk_u0:
                     st = lp.stat()
                     sz = st.st_size
                     mtime_sec = int(st.st_mtime)
@@ -1030,7 +1048,7 @@ class AdbController:
                     elif len(parts) >= 3 and parts[0] == "ERR":
                         seen_u0.add(parts[1])
                         failed[parts[1]] = parts[2]
-                for _, rname in chunk:
+                for _, rname in live_chunk_u0:
                     if rname not in seen_u0:
                         failed[rname] = f"missing mv status (rc={rc_mv})"
             except Exception as exc:

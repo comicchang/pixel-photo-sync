@@ -2777,36 +2777,44 @@ class TestRedTeamRegressions(unittest.TestCase):
                 disp._step()
                 self.assertEqual(mock_heal.call_count, 1)
 
-            # 2) Poison-pill single file failing 3 times is isolated as `failed`, letting good file succeed!
+            # 2) Single bad file failing ONCE during push is isolated IMMEDIATELY; good file succeeds in the SAME tick!
             disp.db.upsert_discovered("alice", "2026/good.jpg", "photo", 10, 1730000001.0)
             disp.db.upsert_discovered("alice", "2026/bad.jpg", "photo", 10, 1730000002.0)
+            disp.db.upsert_discovered("alice", "2026/bad_sha.jpg", "photo", 10, 1730000003.0)
             disp.db.commit()
             rows = disp.db.conn.execute("SELECT id, rel_path FROM items ORDER BY id").fetchall()
-            id_good, id_bad = rows[0]["id"], rows[1]["id"]
+            id_good, id_bad, id_bad_sha = rows[0]["id"], rows[1]["id"], rows[2]["id"]
             disp.db.create_batch("alice-BP", "alice")
             disp.db.mark_item_staged(id_good, "alice-BP", "good.jpg", 10)
             disp.db.mark_item_staged(id_bad, "alice-BP", "bad.jpg", 10)
-            disp.db.update_batch("alice-BP", status="staged", item_count=2, total_bytes=20)
+            disp.db.mark_item_staged(id_bad_sha, "alice-BP", "bad_sha.jpg", 10)
+            disp.db.update_batch("alice-BP", status="staged", item_count=3, total_bytes=30)
             (acc.staging_dir / "good.jpg").write_bytes(b"0123456789")
             (acc.staging_dir / "bad.jpg").write_bytes(b"abcdefghij")
+            (acc.staging_dir / "bad_sha.jpg").write_bytes(b"klmnopqrst")
 
+            # Single call: bad.jpg fails push once -> isolated immediately; bad_sha.jpg fails SHA-256 retry -> isolated immediately;
+            # good.jpg transitions cleanly to on_device in ONE single tick with ZERO blocking!
             with patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
                  patch.object(disp.adb, "list_device_sync_files", return_value=set()), \
-                 patch.object(disp.adb, "push_files_batch", return_value=(["good.jpg"], {"bad.jpg": "MediaStore rejected corrupt MIME"})), \
-                 patch.object(disp.adb, "verify_pushed_hashes", return_value=[]), \
+                 patch.object(disp.adb, "push_files_batch", return_value=(["good.jpg", "bad_sha.jpg"], {"bad.jpg": "MediaStore rejected corrupt MIME"})), \
+                 patch.object(disp.adb, "_shell", return_value=(1, "", "mock_repush_err")), \
+                 patch.object(disp.adb, "verify_pushed_hashes", side_effect=[["bad_sha.jpg"], ["bad_sha.jpg"]]), \
+                 patch.object(disp.adb, "delete_device_sync_files", return_value=(["bad_sha.jpg"], [])) as mock_del_bad, \
                  patch.object(disp.adb, "register_media_batch"), \
                  patch.object(disp.adb, "nudge_photos_foreground"), \
                  patch.object(disp.adb, "get_photos_tx_bytes", return_value=0):
                 disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch())
-                disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch())
-                # 3rd attempt isolates bad.jpg -> good.jpg transitions cleanly to on_device!
-                disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch())
 
             st_bad = disp.db.conn.execute("SELECT status, error_msg FROM items WHERE id=?", (id_bad,)).fetchone()
+            st_bad_sha = disp.db.conn.execute("SELECT status, error_msg FROM items WHERE id=?", (id_bad_sha,)).fetchone()
             st_good = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (id_good,)).fetchone()
             self.assertEqual(st_bad["status"], "failed")
-            self.assertIn("poison_pill_isolated", st_bad["error_msg"])
+            self.assertIn("adb_push_item_isolated", st_bad["error_msg"])
+            self.assertEqual(st_bad_sha["status"], "failed")
+            self.assertIn("sha256_mismatch_isolated", st_bad_sha["error_msg"])
             self.assertEqual(st_good["status"], "on_device")
+            self.assertEqual(mock_del_bad.call_count, 1)
 
             # 3) Stalled Google Photos (nothing_to_free_up on attempt 1 with zero TX) calls restart_photos_and_rescan!
             disp.db.update_batch("alice-BP", pushed_at=time.time() - 3600, last_freeup_at=time.time() - 3600, freeup_attempts=0)

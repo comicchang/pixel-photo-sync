@@ -1088,28 +1088,26 @@ class Dispatcher:
             except Exception as exc:
                 ok_names, fail_map = [], {to_push[0][2]: str(exc)}
             if fail_map:
-                # Poison-pill isolation (production mode): if a small subset of specific files repeatedly fails
-                # while USB transport is healthy (other files succeeded or non-transport error), isolate ONLY those
-                # files as `failed` so they never trap the entire 5 GB batch in an infinite retry loop!
+                # Immediate single-file fault isolation (production mode):
+                # A single non-transport file failure MUST NEVER block the other files in the batch!
+                # Transport/disk-wide errors (offline/not found/no space/protocol fault) still fall through
+                # to batch-level retry so transient USB drops never falsely mark healthy files `failed`.
                 isolated_any = False
-                if self.cfg.test_limit == 0 and len(fail_map) <= 5:
+                if self.cfg.test_limit == 0:
                     for fname, ferr in list(fail_map.items()):
                         low_err = ferr.lower()
-                        if any(k in low_err for k in ("device offline", "not found", "closed", "no space left", "protocol fault")):
+                        if any(k in low_err for k in ("device offline", "not found", "closed", "no space left", "protocol fault", "timeout")):
                             continue
                         row_obj = row_by_out.get(fname)
                         if row_obj is None:
                             continue
                         rid = int(row_obj["id"])
-                        icnt = self._item_push_fails.get(rid, 0) + 1
-                        self._item_push_fails[rid] = icnt
-                        if icnt >= 3:
-                            self._item_push_fails.pop(rid, None)
-                            self.db.mark_item_failed(rid, _scrub_pin_text(f"adb_push_poison_pill_isolated({icnt}): {ferr[:140]}", self.cfg), batch_id=batch_id)
-                            _remove_staging_files(acc.staging_dir, [fname])
-                            fail_map.pop(fname, None)
-                            isolated_any = True
-                            log.warning("[%s] Isolated poison-pill push item %s after %d failures; continuing batch.", acc.name, fname, icnt)
+                        self._item_push_fails.pop(rid, None)
+                        self.db.mark_item_failed(rid, _scrub_pin_text(f"adb_push_item_isolated: {ferr[:140]}", self.cfg), batch_id=batch_id)
+                        _remove_staging_files(acc.staging_dir, [fname])
+                        fail_map.pop(fname, None)
+                        isolated_any = True
+                        log.warning("[%s] Isolated failed push item %s immediately (%s); continuing batch without blocking.", acc.name, fname, ferr[:120])
                 if fail_map:
                     first_name, first_err = next(iter(fail_map.items()))
                     fails = self._push_fail_streak.get(batch_id, 0) + 1
@@ -1176,16 +1174,13 @@ class Dispatcher:
                 except Exception as exc:
                     err_s = str(exc)
                     low_err = err_s.lower()
-                    if self.cfg.test_limit == 0 and not any(k in low_err for k in ("device offline", "not found", "closed", "no space left", "protocol fault")):
+                    if self.cfg.test_limit == 0 and not any(k in low_err for k in ("device offline", "not found", "closed", "no space left", "protocol fault", "timeout")):
                         rid = int(row_obj["id"])
-                        icnt = self._item_push_fails.get(rid, 0) + 1
-                        self._item_push_fails[rid] = icnt
-                        if icnt >= 3:
-                            self._item_push_fails.pop(rid, None)
-                            self.db.mark_item_failed(rid, _scrub_pin_text(f"adb_push_poison_pill_isolated({icnt}): {err_s[:140]}", self.cfg), batch_id=batch_id)
-                            _remove_staging_files(acc.staging_dir, [out_name])
-                            log.warning("[%s] Isolated poison-pill push item %s after %d failures; continuing batch.", acc.name, out_name, icnt)
-                            continue
+                        self._item_push_fails.pop(rid, None)
+                        self.db.mark_item_failed(rid, _scrub_pin_text(f"adb_push_item_isolated: {err_s[:140]}", self.cfg), batch_id=batch_id)
+                        _remove_staging_files(acc.staging_dir, [out_name])
+                        log.warning("[%s] Isolated failed push item %s immediately (%s); continuing batch without blocking.", acc.name, out_name, err_s[:120])
+                        continue
                     fails = self._push_fail_streak.get(batch_id, 0) + 1
                     self._push_fail_streak[batch_id] = fails
                     log.error("[%s] Push error for %s (streak=%d): %s", acc.name, out_name, fails, exc)
@@ -1289,7 +1284,34 @@ class Dispatcher:
                 {n: expected_hashes[n] for n in mismatched},
                 android_user_id=acc.android_user_id,
             )
-            if retry_res is None or len(retry_res) > 0:
+            if (
+                self.cfg.test_limit == 0
+                and retry_res is not None
+                and 0 < len(retry_res) < len(pushed_names)
+            ):
+                # Single/subset SHA-256 failure after retry MUST NOT block the verified good files!
+                # Isolate ONLY the failing files (evict from Pixel, remove staging copy, mark `failed`)
+                # and deliver all verified files in the same tick.
+                bad_set = set(retry_res)
+                self.adb.delete_device_sync_files(
+                    serial,
+                    acc.device_sync_dir,
+                    sorted(bad_set),
+                    android_user_id=acc.android_user_id,
+                )
+                _remove_staging_files(acc.staging_dir, sorted(bad_set))
+                for bad_name in sorted(bad_set):
+                    bad_row = row_by_out.get(bad_name)
+                    if bad_row is not None:
+                        self.db.mark_item_failed(bad_row["id"], "sha256_mismatch_isolated_after_retry", batch_id=batch_id)
+                pushed_names = [nm for nm in pushed_names if nm not in bad_set]
+                log.warning(
+                    "[%s] Isolated %d SHA-256 mismatched file(s) after retry; continuing with %d verified file(s).",
+                    acc.name,
+                    len(bad_set),
+                    len(pushed_names),
+                )
+            elif retry_res is None or len(retry_res) > 0:
                 fails = self._push_fail_streak.get(batch_id, 0) + 1
                 self._push_fail_streak[batch_id] = fails
                 log.error("[%s] SHA-256 still mismatched or unavailable after retry (streak=%d)", acc.name, fails)

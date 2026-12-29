@@ -404,7 +404,16 @@ def import_cloud_inventory(
                 with exiftool.ExifToolHelper() as et:
                     for i in range(0, len(existing_paths), 80):
                         chunk = existing_paths[i : i + 80]
-                        metas = et.get_tags(chunk, tags=["DateTimeOriginal", "CreateDate", "OffsetTimeOriginal"], params=["-fast"])
+                        try:
+                            metas = et.get_tags(chunk, tags=["DateTimeOriginal", "CreateDate", "OffsetTimeOriginal"], params=["-fast"])
+                        except Exception as chunk_exc:
+                            log.warning("EXIF batch chunk failed (%s); falling back per-file so 1 bad file never blocks the rest.", chunk_exc)
+                            metas = []
+                            for single_p in chunk:
+                                try:
+                                    metas.extend(et.get_tags([single_p], tags=["DateTimeOriginal", "CreateDate", "OffsetTimeOriginal"], params=["-fast"]))
+                                except Exception:
+                                    continue
                         for m in metas:
                             sf = m.get("SourceFile")
                             raw_dt = m.get("EXIF:DateTimeOriginal") or m.get("QuickTime:CreateDate") or m.get("EXIF:CreateDate")
