@@ -2278,7 +2278,7 @@ class AdbController:
                     )
                     single_probe_mode = True
                     continue
-                if single_probe_mode and len(check_pts) > 1:
+                if single_probe_mode:
                     skipped_on_viewport.add(target_pts[0])
                     continue
                 log.info(

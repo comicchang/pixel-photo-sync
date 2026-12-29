@@ -51,6 +51,10 @@ class TelegramNotifier:
                 for variant in (pin, esc(pin)):
                     if variant in scrubbed:
                         scrubbed = scrubbed.replace(variant, "[REDACTED_PIN]")
+        if self.cfg.api_token and len(self.cfg.api_token) >= 8:
+            for variant in (self.cfg.api_token, esc(self.cfg.api_token)):
+                if variant in scrubbed:
+                    scrubbed = scrubbed.replace(variant, "[REDACTED_TOKEN]")
         return scrubbed
 
     def send(self, text: str, dedup_key: str = "", cooldown_sec: int = 1800) -> bool:
