@@ -2741,6 +2741,22 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertTrue(any("batch-fix-dates 10" in c for c in cmds_seen))
             self.assertTrue(any("batch-sha256 10" in c for c in cmds_seen))
 
+            # Single-item ERR during batch-sha256 MUST mark ONLY that item mismatched (targeted re-push), not abort all!
+            def fake_run_one_err(args, timeout=30, serial=None, redact_on_error=False, stdin_text=None):
+                if args[:2] == ["shell", "-T"] and len(args) >= 3 and "batch-sha256" in args[2]:
+                    return subprocess.CompletedProcess(args, 0, stdout=f"OK\ta.jpg\t{h1}\nERR\tb.jpg\tFileNotFoundException\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch.object(adb, "_run", side_effect=fake_run_one_err), \
+                 patch.object(adb, "_mediastore_list_published_map", return_value={
+                     "a.jpg": ("content://media/external/images/media", "101"),
+                     "b.jpg": ("content://media/external/images/media", "102"),
+                 }):
+                mismatched_one = adb.verify_pushed_hashes(
+                    "S1", acc.device_sync_dir, {"a.jpg": h1, "b.jpg": h2}, android_user_id=10
+                )
+            self.assertEqual(mismatched_one, ["b.jpg"])
+
     def test_self_healing_watchdogs_poison_pill_empty_stuck_and_stalled_photos_kick(self) -> None:
         """Production self-healing: poison-pill push isolation, empty stuck cleanup, ADB heal, and Photos restart."""
         from dataclasses import replace

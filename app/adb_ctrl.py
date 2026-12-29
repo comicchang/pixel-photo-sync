@@ -218,11 +218,11 @@ class AdbController:
             log.debug("svc wifi enable failed: %s", exc)
 
     def cleanup_device_temp_files(self, serial: str) -> None:
-        """Remove orphaned /data/local/tmp transfer leftovers when no push is active."""
+        """Remove orphaned /data/local/tmp and User-0 DCIM/PixelSync_*/.pps_tmp_* transfer leftovers when idle."""
         try:
             self._shell(
                 serial,
-                "rm -rf /data/local/tmp/.pixel_sync_* /data/local/tmp/pps_xfer_* /data/local/tmp/pps_u0_*",
+                "rm -rf /data/local/tmp/.pixel_sync_* /data/local/tmp/pps_xfer_* /data/local/tmp/pps_u0_* /sdcard/DCIM/PixelSync_*/.pps_tmp_*",
                 timeout=20,
             )
         except Exception as exc:
@@ -994,6 +994,7 @@ class AdbController:
 
         # User 0: chunked USB push into hidden temp dir + single-shell size verify + mv + touch
         self.ensure_sync_dir(serial, sync_dir)
+        self._shell(serial, f"rm -rf {shlex.quote(sync_dir)}/.pps_tmp_*", timeout=20)
         tmp_dir = f"{sync_dir}/.pps_tmp_{os.getpid()}"
         for chunk in chunks:
             self._shell(serial, f"rm -rf {shlex.quote(tmp_dir)} && mkdir -p {shlex.quote(tmp_dir)}", timeout=20)
@@ -1116,22 +1117,24 @@ class AdbController:
                         )
                         return None
                     got_map: dict[str, str] = {}
+                    err_names: set[str] = set()
                     for line in out.splitlines():
                         parts = line.strip().split("\t")
                         if len(parts) >= 3 and parts[0] == "OK" and SHA256_HEX_RE.fullmatch(parts[2].lower()):
                             got_map[parts[1]] = parts[2].lower()
                         elif len(parts) >= 3 and parts[0] == "ERR":
-                            log.error("MediaStoreIO batch-sha256 item error for %s: %s", parts[1], parts[2])
-                            return None
-                    if len(got_map) != len(chunk):
+                            log.warning("MediaStoreIO batch-sha256 item error for %s (%s); marking mismatched for targeted re-push.", parts[1], parts[2])
+                            err_names.add(parts[1])
+                    if len(got_map) + len(err_names) != len(chunk) or (len(err_names) == len(chunk) and len(chunk) > 1):
                         log.error(
-                            "MediaStoreIO batch-sha256 returned %d/%d digests; refusing fail-open pass",
+                            "MediaStoreIO batch-sha256 incomplete/all-failed (ok=%d err=%d total=%d); refusing fail-open pass",
                             len(got_map),
+                            len(err_names),
                             len(chunk),
                         )
                         return None
                     for nm, _, exp_sha in chunk:
-                        if got_map.get(nm) != exp_sha:
+                        if nm in err_names or got_map.get(nm) != exp_sha:
                             mismatched_ms.append(nm)
                 return mismatched_ms
 
@@ -1716,6 +1719,10 @@ class AdbController:
             time.sleep(4.0)
             root = self._dump_ui_xml(serial, dump_path)
             if root is None:
+                try:
+                    self._shell(serial, "pkill -f uiautomator 2>/dev/null || true", timeout=10)
+                except Exception:
+                    pass
                 continue
             if self._is_photos_anr(root):
                 log.warning("[%s] Google Photos ANR detected (attempt %d/3); restarting Photos...", acc.name, attempt + 1)
