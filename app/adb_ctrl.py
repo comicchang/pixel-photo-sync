@@ -453,11 +453,17 @@ class AdbController:
 
         rc, out, err = self._shell(
             serial,
-            f"find {shlex.quote(sync_dir)} -maxdepth 1 -type f ! -name '.*' ! -name '*.tmp_sync' -exec basename {{}} \\;",
+            f"ls -1p {shlex.quote(sync_dir)}",
         )
         if rc != 0:
             raise RuntimeError(f"list device files in {sync_dir} failed: {err}")
-        return {line.strip() for line in out.splitlines() if line.strip()}
+        files: set[str] = set()
+        for raw_line in out.splitlines():
+            name = raw_line.strip()
+            if not name or name.endswith("/") or name.startswith(".") or name.endswith(".tmp_sync"):
+                continue
+            files.add(name)
+        return files
 
     def delete_device_sync_files(
         self,

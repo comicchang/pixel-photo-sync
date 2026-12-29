@@ -1388,21 +1388,74 @@ class Dispatcher:
         expected_out_names = {r["output_name"] for r in batch_items if r["output_name"]}
         vanished_files = expected_out_names - present_files
         if not in_freeup_auth_window and vanished_files:
-            log.error(
-                "[%s] Batch %s (%s): %d file(s) vanished outside confirmed Free up space window! Marking stuck (refusing fail-open backed_up).",
-                acc.name,
-                batch_id,
-                acc.transport,
-                len(vanished_files),
-            )
-            self.db.update_batch(batch_id, status="stuck", freeup_executed_at=None, note=f"vanished_outside_freeup_window({len(vanished_files)})")
-            self.notifier.send(
-                f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 异常清空拦截</b>\n"
-                f"批次 <code>{esc(batch_id)}</code>（{esc(acc.transport)}）在非释放空间窗口内发生 <b>{len(vanished_files)}</b> 个文件消失（疑似手机端手动误删）。程序已拦截，未标记为已备份；若确认已手动释放，可执行 <code>pixel-sync abandon-batch --batch-id {esc(batch_id)}</code>。",
-                dedup_key=f"wipe_guard_{batch_id}",
-                cooldown_sec=43200,
-            )
-            return
+            if self.cfg.test_limit == 0:
+                # Production non-blocking mode (zero data loss, zero stall):
+                # External deletions (e.g. Google Photos syncing cloud Trash during Quota Reclaim)
+                # MUST NEVER mark items backed_up AND MUST NEVER freeze the pipeline!
+                # Return ONLY the vanished items safely to `pending` so Pixel 1 re-uploads fresh copies,
+                # while keeping the remaining on-device files moving cleanly!
+                vanished_sorted = sorted(vanished_files)
+                requeued_cnt = self.db.requeue_batch_items_by_output(
+                    batch_id,
+                    vanished_sorted,
+                    reason=f"requeued_vanished_outside_freeup({len(vanished_sorted)})",
+                )
+                if acc.transport == "adb":
+                    _remove_staging_files(acc.staging_dir, vanished_sorted)
+                surviving = self.db.get_batch_items(batch_id, statuses=("on_device",))
+                log.warning(
+                    "[%s] Batch %s (%s): %d file(s) vanished outside Free up space window (e.g. cloud Trash sync); "
+                    "requeued %d item(s) safely to pending (NEVER backed_up), %d surviving on device.",
+                    acc.name,
+                    batch_id,
+                    acc.transport,
+                    len(vanished_sorted),
+                    requeued_cnt,
+                    len(surviving),
+                )
+                self.notifier.send(
+                    f"🔄 <b>Pixel Photo Sync [{esc(acc.name)}] 非阻塞自愈（外部删除退回重传）</b>\n"
+                    f"批次 <code>{esc(batch_id)}</code> 有 <b>{len(vanished_sorted)}</b> 个文件在释放窗口外消失（常见于网页端「洗配额」移入回收站触发手机同步删除）。\n"
+                    f"已安全退回 <code>pending</code>（绝不误标已备份，NAS 原片无损）待自动重传；其余 <b>{len(surviving)}</b> 个文件继续正常推进，不阻塞流水线。",
+                    dedup_key=f"vanished_requeue_{batch_id}",
+                    cooldown_sec=3600,
+                )
+                if not surviving:
+                    backed_up_items = self.db.get_batch_items(batch_id, statuses=("backed_up",))
+                    if backed_up_items:
+                        self._finalize_batch(acc, batch_id, f"requeued_vanished({len(vanished_sorted)})", serial=serial)
+                    else:
+                        self.db.abandon_batch(batch_id, reason=f"all_vanished_requeued({len(vanished_sorted)})")
+                        self._clear_turn_if_account(acc.name)
+                        self.db.set_kv("last_served_account", acc.name)
+                    return
+                surviving_bytes = sum(int(r["output_size"] or 0) for r in surviving)
+                self.db.update_batch(
+                    batch_id,
+                    status="on_device",
+                    item_count=len(surviving),
+                    total_bytes=surviving_bytes,
+                    freeup_executed_at=None,
+                    note=f"requeued_vanished({len(vanished_sorted)}), surviving={len(surviving)}",
+                )
+                batch_row = self.db.get_active_batch() or batch_row
+                batch_items = surviving
+            else:
+                log.error(
+                    "[%s] Batch %s (%s): %d file(s) vanished outside confirmed Free up space window! Marking stuck (refusing fail-open backed_up).",
+                    acc.name,
+                    batch_id,
+                    acc.transport,
+                    len(vanished_files),
+                )
+                self.db.update_batch(batch_id, status="stuck", freeup_executed_at=None, note=f"vanished_outside_freeup_window({len(vanished_files)})")
+                self.notifier.send(
+                    f"🚨 <b>Pixel Photo Sync [{esc(acc.name)}] 异常清空拦截</b>\n"
+                    f"批次 <code>{esc(batch_id)}</code>（{esc(acc.transport)}）在非释放空间窗口内发生 <b>{len(vanished_files)}</b> 个文件消失（疑似手机端手动误删）。程序已拦截，未标记为已备份；若确认已手动释放，可执行 <code>pixel-sync abandon-batch --batch-id {esc(batch_id)}</code>。",
+                    dedup_key=f"wipe_guard_{batch_id}",
+                    cooldown_sec=43200,
+                )
+                return
 
         cleared = [r["output_name"] for r in batch_items if r["output_name"] and r["output_name"] not in present_files]
         if cleared:

@@ -2622,6 +2622,63 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(st1, "pending")
             db.close()
 
+    def test_production_vanished_files_requeue_nonblocking_and_preserve_survivors(self) -> None:
+        """Production mode (test_limit=0): files vanished outside freeup (e.g. cloud Trash sync during Quota Reclaim)
+        must requeue safely to pending (NEVER backed_up) and let surviving files continue without sticking."""
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg = replace(_make_test_config(root, (acc,)), test_limit=0)
+            disp = Dispatcher(cfg)
+
+            disp.db.upsert_discovered("alice", "2026/IMG_V1.JPG", "photo", 1000, 1730000100.0)
+            disp.db.upsert_discovered("alice", "2026/IMG_S2.JPG", "photo", 2000, 1730000200.0)
+            disp.db.commit()
+            rows = disp.db.conn.execute("SELECT id, rel_path FROM items ORDER BY id").fetchall()
+            id_v1, id_s2 = rows[0]["id"], rows[1]["id"]
+
+            disp.db.create_batch("alice-B999", "alice")
+            disp.db.mark_item_staged(id_v1, "alice-B999", "IMG_V1_aa.jpg", 1000)
+            disp.db.mark_item_staged(id_s2, "alice-B999", "IMG_S2_bb.jpg", 2000)
+            disp.db.mark_batch_items_on_device_by_output("alice-B999", ["IMG_V1_aa.jpg", "IMG_S2_bb.jpg"])
+            disp.db.update_batch(
+                "alice-B999",
+                status="stuck",
+                item_count=2,
+                total_bytes=3000,
+                pushed_at=time.time() - 3600,
+                last_freeup_at=time.time() - 10,
+                freeup_executed_at=None,
+                note="vanished_outside_freeup_window(1)",
+            )
+            (acc.staging_dir / "IMG_V1_aa.jpg").write_bytes(b"v")
+            (acc.staging_dir / "IMG_S2_bb.jpg").write_bytes(b"s")
+
+            dev_info = DeviceInfo(
+                serial="S1", state="ready", model="Pixel XL", device="marlin", android_release="10",
+                free_mb=12000, battery_level=100, battery_temp_c=24.0, plugged=True, wifi_connected=True, current_user_id=0,
+            )
+            disp._last_tx_sample_ts = time.time()
+            # Only IMG_S2_bb.jpg remains on device; IMG_V1_aa.jpg vanished outside freeup window!
+            with patch.object(disp.adb, "list_device_sync_files", return_value={"IMG_S2_bb.jpg"}):
+                disp._monitor_on_device_batch("S1", dev_info, acc, disp.db.get_active_batch())
+
+            # IMG_V1 must be safely requeued to pending (NOT backed_up!), staging cleaned, batch un-stuck -> on_device!
+            st_v1 = disp.db.conn.execute("SELECT status, batch_id FROM items WHERE id=?", (id_v1,)).fetchone()
+            st_s2 = disp.db.conn.execute("SELECT status, batch_id FROM items WHERE id=?", (id_s2,)).fetchone()
+            b_row = disp.db.get_active_batch()
+            self.assertEqual(st_v1["status"], "pending")
+            self.assertIsNone(st_v1["batch_id"])
+            self.assertEqual(st_s2["status"], "on_device")
+            self.assertEqual(b_row["status"], "on_device")
+            self.assertEqual(b_row["item_count"], 1)
+            self.assertFalse((acc.staging_dir / "IMG_V1_aa.jpg").exists())
+            self.assertTrue((acc.staging_dir / "IMG_S2_bb.jpg").exists())
+            disp.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

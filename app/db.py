@@ -544,6 +544,25 @@ class ProgressDB:
         self.conn.commit()
         return total
 
+    def requeue_batch_items_by_output(self, batch_id: str, output_names: list[str], reason: str = "requeued_vanished") -> int:
+        """Return vanished/unconfirmed batch items safely back to pending (NEVER backed_up)."""
+        if not output_names:
+            return 0
+        now = time.time()
+        total = 0
+        for i in range(0, len(output_names), 500):
+            chunk = output_names[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = self.conn.execute(
+                f"UPDATE items SET status='pending', batch_id=NULL, output_name=NULL, output_size=0, error_msg=?, updated_at=? "
+                f"WHERE batch_id=? AND status IN ('staged', 'on_device') AND output_name IN ({placeholders}) "
+                f"AND EXISTS (SELECT 1 FROM batches WHERE batch_id=? AND status IN ('preparing', 'staged', 'pushing', 'on_device', 'stuck'))",
+                [reason[:500], now, batch_id, *chunk, batch_id],
+            )
+            total += cur.rowcount
+        self.conn.commit()
+        return total
+
     def get_batch_items(self, batch_id: str, statuses: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
         if statuses:
             ph = ",".join("?" for _ in statuses)
