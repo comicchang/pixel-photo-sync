@@ -2804,6 +2804,25 @@ class TestRedTeamRegressions(unittest.TestCase):
                  patch.object(disp.adb, "restart_photos_and_rescan") as mock_kick:
                 disp._monitor_on_device_batch("S1", dev_info, acc, disp.db.get_active_batch())
             self.assertEqual(mock_kick.call_count, 1)
+
+            # 4) Failed sliding-window refill (5 times) MUST requeue ONLY staged refill items and leave on_device pool intact!
+            disp.db.upsert_discovered("alice", "2026/refill_fail.jpg", "photo", 10, 1730000099.0)
+            disp.db.commit()
+            id_rf = disp.db.conn.execute("SELECT id FROM items WHERE rel_path='2026/refill_fail.jpg'").fetchone()["id"]
+            disp.db.mark_item_staged(id_rf, "alice-BP", "refill_fail.jpg", 10)
+            (acc.staging_dir / "refill_fail.jpg").write_bytes(b"1234567890")
+            with patch.object(disp.adb, "ensure_profile_active", return_value=(True, "ok")), \
+                 patch.object(disp.adb, "list_device_sync_files", return_value={"good.jpg"}), \
+                 patch.object(disp.adb, "push_file", side_effect=RuntimeError("device offline")):
+                for _ in range(5):
+                    disp._push_batch_via_adb("S1", acc, disp.db.get_active_batch(), is_refill=True)
+            # Refill staged item must be back to pending (no infinite refill loop), while good.jpg stays on_device!
+            st_rf = disp.db.conn.execute("SELECT status, batch_id FROM items WHERE id=?", (id_rf,)).fetchone()
+            st_gd = disp.db.conn.execute("SELECT status FROM items WHERE id=?", (id_good,)).fetchone()
+            self.assertEqual(st_rf["status"], "pending")
+            self.assertIsNone(st_rf["batch_id"])
+            self.assertEqual(st_gd["status"], "on_device")
+            self.assertEqual(len(disp.db.get_batch_items("alice-BP", statuses=("staged",))), 0)
             disp.db.close()
 
 

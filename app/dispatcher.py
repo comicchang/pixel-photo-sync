@@ -1124,7 +1124,18 @@ class Dispatcher:
                     )
                     if fails >= 5:
                         if is_refill:
-                            log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
+                            staged_names = [r["output_name"] for r in items if r["output_name"]]
+                            requeued_r = self.db.requeue_batch_items_by_output(
+                                batch_id, staged_names, reason=f"refill_push_failed_requeued({fails})"
+                            )
+                            _remove_staging_files(acc.staging_dir, staged_names)
+                            log.warning(
+                                "[%s] Refill push failed %d times on %s; requeued %d staged refill item(s) to pending so active on_device pool stays unblocked.",
+                                acc.name,
+                                fails,
+                                batch_id,
+                                requeued_r,
+                            )
                             self._push_fail_streak.pop(batch_id, None)
                         elif self.cfg.test_limit == 0:
                             log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
@@ -1180,7 +1191,18 @@ class Dispatcher:
                     log.error("[%s] Push error for %s (streak=%d): %s", acc.name, out_name, fails, exc)
                     if fails >= 5:
                         if is_refill:
-                            log.warning("[%s] Refill push failed %d times on %s; keeping active on_device pool intact.", acc.name, fails, batch_id)
+                            staged_names = [r["output_name"] for r in items if r["output_name"]]
+                            requeued_r = self.db.requeue_batch_items_by_output(
+                                batch_id, staged_names, reason=f"refill_push_failed_requeued({fails})"
+                            )
+                            _remove_staging_files(acc.staging_dir, staged_names)
+                            log.warning(
+                                "[%s] Refill push failed %d times on %s; requeued %d staged refill item(s) to pending so active on_device pool stays unblocked.",
+                                acc.name,
+                                fails,
+                                batch_id,
+                                requeued_r,
+                            )
                             self._push_fail_streak.pop(batch_id, None)
                         elif self.cfg.test_limit == 0:
                             log.warning("[%s] Non-blocking push recovery: abandoning failed batch %s after %d attempts so next stage/sibling is never blocked.", acc.name, batch_id, fails)
@@ -1227,7 +1249,14 @@ class Dispatcher:
             log.error("[%s] SHA-256 verification tool failed on device (streak=%d); refusing fail-open on_device.", acc.name, fails)
             if fails >= 5:
                 self._push_fail_streak.pop(batch_id, None)
-                if not is_refill:
+                if is_refill:
+                    staged_names = [r["output_name"] for r in items if r["output_name"]]
+                    self.db.requeue_batch_items_by_output(
+                        batch_id, staged_names, reason=f"refill_sha256_verify_failed_requeued({fails})"
+                    )
+                    _remove_staging_files(acc.staging_dir, staged_names)
+                    log.warning("[%s] Refill SHA-256 verify failed %d times on %s; requeued staged refill items to keep pool unblocked.", acc.name, fails, batch_id)
+                else:
                     _remove_staging_files(acc.staging_dir, pushed_names)
                     self.db.abandon_batch(batch_id, reason=f"sha256_verify_failed_{fails}")
                     self._clear_turn_if_account(acc.name)
@@ -1243,14 +1272,17 @@ class Dispatcher:
             for name in mismatched:
                 local_file = acc.staging_dir / name
                 if local_file.exists():
-                    self.adb.push_file(
-                        serial,
-                        acc.device_sync_dir,
-                        local_file,
-                        name,
-                        android_user_id=acc.android_user_id,
-                        replace_existing=True,
-                    )
+                    try:
+                        self.adb.push_file(
+                            serial,
+                            acc.device_sync_dir,
+                            local_file,
+                            name,
+                            android_user_id=acc.android_user_id,
+                            replace_existing=True,
+                        )
+                    except Exception as exc:
+                        log.warning("[%s] SHA-256 mismatch re-push failed for %s: %s", acc.name, name, exc)
             retry_res = self.adb.verify_pushed_hashes(
                 serial,
                 acc.device_sync_dir,
@@ -1263,7 +1295,14 @@ class Dispatcher:
                 log.error("[%s] SHA-256 still mismatched or unavailable after retry (streak=%d)", acc.name, fails)
                 if fails >= 5:
                     self._push_fail_streak.pop(batch_id, None)
-                    if not is_refill:
+                    if is_refill:
+                        staged_names = [r["output_name"] for r in items if r["output_name"]]
+                        self.db.requeue_batch_items_by_output(
+                            batch_id, staged_names, reason=f"refill_sha256_mismatch_requeued({fails})"
+                        )
+                        _remove_staging_files(acc.staging_dir, staged_names)
+                        log.warning("[%s] Refill SHA-256 mismatch failed %d times on %s; requeued staged refill items to keep pool unblocked.", acc.name, fails, batch_id)
+                    else:
                         _remove_staging_files(acc.staging_dir, pushed_names)
                         self.db.abandon_batch(batch_id, reason=f"sha256_mismatch_{fails}")
                         self._clear_turn_if_account(acc.name)

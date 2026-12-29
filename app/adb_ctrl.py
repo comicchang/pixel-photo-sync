@@ -218,9 +218,13 @@ class AdbController:
             log.debug("svc wifi enable failed: %s", exc)
 
     def cleanup_device_temp_files(self, serial: str) -> None:
-        """Remove orphaned /data/local/tmp/.pixel_sync_* transfer leftovers when no push is active."""
+        """Remove orphaned /data/local/tmp transfer leftovers when no push is active."""
         try:
-            self._shell(serial, "rm -rf /data/local/tmp/.pixel_sync_*", timeout=20)
+            self._shell(
+                serial,
+                "rm -rf /data/local/tmp/.pixel_sync_* /data/local/tmp/pps_xfer_* /data/local/tmp/pps_u0_*",
+                timeout=20,
+            )
         except Exception as exc:
             log.debug("cleanup_device_temp_files failed: %s", exc)
 

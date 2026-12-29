@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.3.0
+// @version      2.3.1
 // @description  支持断点续扫 + 本地详情缓存增量提速 + 免重扫自动加载缓存计划：① 打开即用群晖缓存计划（零等待）或增量/断点续扫 → ② 清理重复/旧静态图或一键「洗配额」（移旧入 60 天回收站并自动同步修剪清单与排 Pixel 重传）。
 // @author       pixel-photo-sync
 // @license      LicenseRef-MITNC-1.0
@@ -423,6 +423,7 @@
       });
     };
 
+    let resumedFirstPage = Boolean(resumeCkpt && resumeCkpt.account === cleanAccount && !indexDone && pageId);
     while (!indexDone) {
       if (shouldAbort()) {
         await persistCkpt();
@@ -431,7 +432,24 @@
         throw err;
       }
       pageNum += 1;
-      const data = await photosRpc("lcxiM", [pageId, null, 500, null, 1, 3], 1, 2000);
+      let data;
+      try {
+        data = await photosRpc("lcxiM", [pageId, null, 500, null, 1, 3], 1, 2000);
+        resumedFirstPage = false;
+      } catch (rpcErr) {
+        if (resumedFirstPage) {
+          // Self-heal expired Google Photos pagination cursor: reset Phase 1 cursor while keeping IndexedDB detail cache!
+          await clearScanCheckpoint(signedInEmail);
+          itemsByKey.clear();
+          seenPageIds.clear();
+          pageId = null;
+          pageNum = 0;
+          resumedFirstPage = false;
+          onProgress(5, "ℹ️ 上次断点分页游标已过期，保留本地详情缓存自动从第 1 页重扫...");
+          continue;
+        }
+        throw rpcErr;
+      }
       if (!Array.isArray(data)) throw new Error(`第 ${pageNum} 页返回异常。`);
       const list = Array.isArray(data[0]) ? data[0] : [];
       for (const raw of list) {
@@ -671,11 +689,19 @@
         return false;
       }
       for (let i = 0; i < keys.length; i += 100) {
-        if (shouldAbort()) throw new Error(`已中止（已处理前 ${i} 项）。`);
+        if (shouldAbort()) {
+          const err = new Error(`已中止（已处理前 ${i} 项）。`);
+          err.processedCount = i;
+          throw err;
+        }
         const batch = keys.slice(i, i + 100);
         const req = mode === "trash" ? [null, 1, batch, 3] : [null, 3, batch, 2];
         const res = await photosRpc("XwAOJf", req, 1, 3000);
-        if (!Array.isArray(res) || res.length === 0) throw new Error(`${label}返回异常，已中止。`);
+        if (!Array.isArray(res) || res.length === 0) {
+          const err = new Error(`${label}返回异常，已中止（已处理前 ${i} 项）。`);
+          err.processedCount = i;
+          throw err;
+        }
         const done = Math.min(i + 100, keys.length);
         onProgress(Math.round((done / keys.length) * 100), `${label}：${done} / ${keys.length}`);
         await sleep(1500);
@@ -1243,7 +1269,18 @@
     }
 
     async function executeTrashFlow(planObj) {
-      const ok = await runCleanup(planObj, "trash", setProgress, () => abortFlag);
+      let ok = false;
+      let partialCount = 0;
+      try {
+        ok = await runCleanup(planObj, "trash", setProgress, () => abortFlag);
+      } catch (err) {
+        partialCount = Number(err?.processedCount || 0);
+        const accName = planObj.account || matchedAccount?.name || "";
+        if (partialCount > 0 && accName) {
+          await pruneServerInventoryQuietly(accName, (planObj.trash_media_keys || []).slice(0, partialCount));
+        }
+        throw err;
+      }
       if (!ok) return;
       const n = planObj.summary?.total_to_trash || 0;
       const accName = planObj.account || matchedAccount?.name || "";
@@ -1364,9 +1401,38 @@
       if (!activeReclaimPlan || !matchedAccount) return;
       runGuarded(async () => {
         const planCopy = activeReclaimPlan;
-        const ok = await runCleanup(planCopy, "trash", setProgress, () => abortFlag);
-        if (!ok) return;
         const accName = planCopy.account || matchedAccount.name;
+        let ok = false;
+        try {
+          ok = await runCleanup(planCopy, "trash", setProgress, () => abortFlag);
+        } catch (err) {
+          const partialCount = Number(err?.processedCount || 0);
+          if (partialCount > 0 && accName) {
+            const partialMediaKeys = (planCopy.trash_media_keys || []).slice(0, partialCount);
+            const partialItemIds = Array.from(
+              new Set(
+                (planCopy.actions || [])
+                  .slice(0, partialCount)
+                  .map((a) => Number(a?.nas_item_id || 0))
+                  .filter((id) => id > 0)
+              )
+            );
+            await pruneServerInventoryQuietly(accName, partialMediaKeys);
+            if (partialItemIds.length > 0) {
+              try {
+                await apiCall(apiUrl, apiToken, "POST", "/api/v1/reclaim-requeue", {
+                  account: accName,
+                  google_email: getSignedInEmail(),
+                  item_ids: partialItemIds,
+                });
+              } catch (_) {
+                // ignore best-effort partial sync
+              }
+            }
+          }
+          throw err;
+        }
+        if (!ok) return;
         await gmSet(KEY_LAST_TRASHED_PREFIX + accName, JSON.stringify(planCopy));
         await loadSavedUndo(accName);
         setProgress(90, "旧占空间副本已入回收站，正在同步修剪清单并排入 Pixel 1 重传队列...");
