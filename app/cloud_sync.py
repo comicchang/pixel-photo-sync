@@ -887,10 +887,10 @@ def plan_quota_reclaim(
         if ci["takesUpSpace"] is False and ci["isOriginalQuality"] is True and ci["stem"] and ci["size"]:
             free_orig_index.add((ci["stem"], int(ci["size"]), bool(ci["isVideo"])))
 
-    # Index all non-missing local DB rows for this account by canonical stem
+    # Index all non-missing, non-ignored local DB rows for this account by canonical stem
     local_rows = db.conn.execute(
         "SELECT id, status, rel_path, item_type, has_motion, size, mtime, paired_video_rel, paired_video_size "
-        "FROM items WHERE account=? AND status != 'missing'",
+        "FROM items WHERE account=? AND status NOT IN ('missing', 'skipped_ignored')",
         (acc.name,),
     ).fetchall()
     local_by_stem: dict[str, list[Any]] = defaultdict(list)

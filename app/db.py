@@ -248,8 +248,8 @@ class ProgressDB:
             if row is None:
                 return "unchanged"
 
-        if row["status"] in ("backed_up", "skipped_cloud"):
-            # Do not re-queue already backed_up / skipped_cloud items on pure mtime drift (e.g. NAS metadata touch)
+        if row["status"] in ("backed_up", "skipped_cloud", "skipped_ignored"):
+            # Do not re-queue already backed_up / skipped_cloud / skipped_ignored items on pure mtime drift
             # when item_type, motion flag, size, and paired video size/rel are all identical!
             unchanged = (
                 row["item_type"] == item_type
@@ -272,14 +272,14 @@ class ProgressDB:
         if unchanged:
             return "unchanged"
 
-        # Only staged/on_device are truly in-flight; skipped_cloud & missing MUST be re-queued if present/changed.
+        # Only staged/on_device are truly in-flight; skipped_cloud/skipped_ignored/missing re-queue if genuinely changed.
         # Guard UPDATE with explicit status predicate to prevent clobbering concurrent staged/on_device transition!
-        if row["status"] in ("pending", "backed_up", "failed", "skipped_cloud", "missing"):
+        if row["status"] in ("pending", "backed_up", "failed", "skipped_cloud", "skipped_ignored", "missing"):
             cur = self.conn.execute(
                 "UPDATE items SET item_type=?, has_motion=?, size=?, mtime=?, paired_video_rel=?, paired_video_size=?, "
                 "paired_video_mtime=?, status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
                 "error_msg=NULL, updated_at=? "
-                "WHERE id=? AND status IN ('pending', 'backed_up', 'failed', 'skipped_cloud', 'missing')",
+                "WHERE id=? AND status IN ('pending', 'backed_up', 'failed', 'skipped_cloud', 'skipped_ignored', 'missing')",
                 (item_type, hm, size, mtime, paired_video_rel, paired_video_size, paired_video_mtime, now, row["id"]),
             )
             return "requeued" if cur.rowcount == 1 else "in_flight"
@@ -294,7 +294,7 @@ class ProgressDB:
 
     def remove_orphan_paired_video(self, account: str, video_rel: str) -> None:
         self.conn.execute(
-            "DELETE FROM items WHERE account = ? AND rel_path = ? AND item_type = 'video' AND status IN ('pending', 'failed')",
+            "DELETE FROM items WHERE account = ? AND rel_path = ? AND item_type = 'video' AND status IN ('pending', 'failed', 'skipped_ignored')",
             (account, video_rel),
         )
 
@@ -494,6 +494,17 @@ class ProgressDB:
             "UPDATE items SET status=?, error_msg=?, retry_count=retry_count+1, updated_at=? "
             "WHERE id=? AND status IN ('pending', 'failed') AND batch_id IS NULL",
             (new_status, error_msg[:1000], time.time(), item_id),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def mark_item_ignored(self, item_id: int, reason: str) -> int:
+        """Silently ignore an unbackuppable item (e.g. <0.30s video fragment) without counting it as failed."""
+        cur = self.conn.execute(
+            "UPDATE items SET status='skipped_ignored', batch_id=NULL, output_name=NULL, output_size=0, "
+            "error_msg=?, updated_at=? "
+            "WHERE id=? AND status IN ('pending', 'failed')",
+            (reason[:1000], time.time(), item_id),
         )
         self.conn.commit()
         return cur.rowcount

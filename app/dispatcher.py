@@ -471,8 +471,8 @@ class Dispatcher:
                         )
                     return "stop_unmounted"
                 if isinstance(exc_obj, SkippableMediaError):
-                    log.info("[%s] Auto-skipped unbackuppable media %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc_obj)
-                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc_obj), self.cfg), batch_id=None)
+                    log.info("[%s] Silently ignoring unbackuppable media %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc_obj)
+                    self.db.mark_item_ignored(row["id"], _scrub_pin_text(str(exc_obj), self.cfg))
                     return "ok"
                 failed_count += 1
                 log.error("[%s] Failed staging %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc_obj)

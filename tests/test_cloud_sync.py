@@ -2850,6 +2850,58 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(len(disp.db.get_batch_items("alice-BP", statuses=("staged",))), 0)
             disp.db.close()
 
+    def test_skippable_tiny_video_is_silently_ignored_not_failed_and_not_requeued(self) -> None:
+        from app.muxer_wrap import SkippableMediaError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            acc.source_root.mkdir(parents=True, exist_ok=True)
+            acc.staging_dir.mkdir(parents=True, exist_ok=True)
+            (acc.source_root / "2026").mkdir(parents=True, exist_ok=True)
+            (acc.source_root / "2026/tiny.mov").write_bytes(b"tiny")
+            (acc.source_root / "2026/good.jpg").write_bytes(b"good-photo-bytes")
+
+            cfg = _make_test_config(root, (acc,))
+            disp = Dispatcher(cfg)
+            disp.db.upsert_discovered("alice", "2026/tiny.mov", "video", 4, 1730000002.0)
+            disp.db.upsert_discovered("alice", "2026/good.jpg", "photo", 16, 1730000001.0)
+            disp.db.commit()
+
+            def fake_stage_item(**kwargs):
+                if kwargs["rel_path"].endswith("tiny.mov"):
+                    raise SkippableMediaError("Video duration 0.12s < 0.30s; Google Photos cannot back up sub-300ms clips")
+                tmp = acc.staging_dir / ".good.jpg.1.tmp"
+                tmp.write_bytes(b"good-photo-bytes")
+                return ("good.jpg", 16, {"tmp_path": str(tmp)})
+
+            class FakeET:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with patch("app.dispatcher.stage_item", side_effect=fake_stage_item), \
+                 patch("app.dispatcher.exiftool.ExifToolHelper", return_value=FakeET()), \
+                 patch.object(disp.notifier, "send") as mock_notify:
+                bid = disp.prepare_batch(acc, max_bytes=1024 * 1024, max_files=10)
+
+            self.assertIsNotNone(bid)
+            self.assertEqual(mock_notify.call_count, 0)
+            tiny_row = disp.db.conn.execute("SELECT status, batch_id FROM items WHERE rel_path='2026/tiny.mov'").fetchone()
+            self.assertEqual(tiny_row["status"], "skipped_ignored")
+            self.assertIsNone(tiny_row["batch_id"])
+            self.assertEqual(disp.db.get_failed_items("alice"), [])
+            # Unchanged re-discovery (even with mtime drift) MUST NOT re-queue the ignored clip
+            res_same = disp.db.upsert_discovered("alice", "2026/tiny.mov", "video", 4, 1730099999.0)
+            self.assertEqual(res_same, "unchanged")
+            self.assertEqual(disp.db.retry_failed("alice"), 0)
+            # Only if the file genuinely changes size does it re-queue
+            res_changed = disp.db.upsert_discovered("alice", "2026/tiny.mov", "video", 4096, 1730099999.0)
+            self.assertEqual(res_changed, "requeued")
+            disp.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
