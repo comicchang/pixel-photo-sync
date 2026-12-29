@@ -18,6 +18,10 @@ log = logging.getLogger("muxer")
 SAFE_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+class SkippableMediaError(ValueError):
+    """Expected unbackuppable media (e.g., sub-300ms video fragment skipped by Google Photos)."""
+
+
 def _load_muxer_cls() -> Any:
     """Lazy import MotionPhoto2 Muxer so CLI commands unrelated to muxing remain usable."""
     if "/opt/motionphoto2" not in sys.path:
@@ -260,10 +264,10 @@ def stage_item(
             if raw_dur is not None:
                 dur_val = float(raw_dur)
                 if 0.0 <= dur_val < 0.30:
-                    raise ValueError(
+                    raise SkippableMediaError(
                         f"Standalone video duration {dur_val:.2f}s < 0.30s (Google Photos refuses to back up sub-300ms clips)"
                     )
-        except ValueError:
+        except SkippableMediaError:
             raise
         except Exception:
             pass

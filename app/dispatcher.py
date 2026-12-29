@@ -16,7 +16,7 @@ from app.adb_ctrl import AdbController, DeviceInfo, sha256_file
 from app.api_server import start_api_server_background
 from app.config import AccountProfile, Config
 from app.db import BatchNotActiveError, ProgressDB
-from app.muxer_wrap import stage_item
+from app.muxer_wrap import SkippableMediaError, stage_item
 from app.notifier import TelegramNotifier, esc
 from app.scanner import SKIP_DIRS, SKIP_FILES, scan_all_accounts
 
@@ -470,6 +470,10 @@ class Dispatcher:
                             cooldown_sec=1800,
                         )
                     return "stop_unmounted"
+                if isinstance(exc_obj, SkippableMediaError):
+                    log.info("[%s] Auto-skipped unbackuppable media %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc_obj)
+                    self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc_obj), self.cfg), batch_id=None)
+                    return "ok"
                 failed_count += 1
                 log.error("[%s] Failed staging %s (%s): %s", acc.name, row["rel_path"], row["item_type"], exc_obj)
                 self.db.mark_item_failed(row["id"], _scrub_pin_text(str(exc_obj), self.cfg), batch_id=batch_id)
@@ -724,11 +728,6 @@ class Dispatcher:
                 where,
                 len(deleted),
                 len(still_present),
-            )
-            self.notifier.send(
-                f"ℹ️ <b>Pixel Photo Sync [{esc(acc.name)}] 非阻塞残留自愈</b>：<code>{esc(where)}</code> 原生释放未清净的 {len(rem)} 个临时副本已自动清理 {len(deleted)} 个（NAS 原片无损），继续下一阶段不阻塞。",
-                dedup_key=f"residual_evict_{acc.name}",
-                cooldown_sec=3600,
             )
             return True
 
@@ -1615,13 +1614,6 @@ class Dispatcher:
                     len(vanished_sorted),
                     requeued_cnt,
                     len(surviving),
-                )
-                self.notifier.send(
-                    f"🔄 <b>Pixel Photo Sync [{esc(acc.name)}] 非阻塞自愈（外部删除退回重传）</b>\n"
-                    f"批次 <code>{esc(batch_id)}</code> 有 <b>{len(vanished_sorted)}</b> 个文件在释放窗口外消失（常见于网页端「洗配额」移入回收站触发手机同步删除）。\n"
-                    f"已安全退回 <code>pending</code>（绝不误标已备份，NAS 原片无损）待自动重传；其余 <b>{len(surviving)}</b> 个文件继续正常推进，不阻塞流水线。",
-                    dedup_key=f"vanished_requeue_{batch_id}",
-                    cooldown_sec=3600,
                 )
                 if not surviving:
                     backed_up_items = self.db.get_batch_items(batch_id, statuses=("backed_up",))

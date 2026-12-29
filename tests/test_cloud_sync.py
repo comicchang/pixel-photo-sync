@@ -2378,7 +2378,8 @@ class TestRedTeamRegressions(unittest.TestCase):
                 def get_metadata(self, _paths):
                     return [{"QuickTime:Duration": 0.10}]
 
-            with self.assertRaises(ValueError):
+            from app.muxer_wrap import SkippableMediaError
+            with self.assertRaises(SkippableMediaError):
                 stage_item(FakeETShort(), src, root / "work", root / "stage", "video", "IMG_3626.MOV")
 
             class FakeETOk:
