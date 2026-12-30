@@ -260,7 +260,7 @@ class ProgressDB:
             )
         else:
             unchanged = (
-                row["status"] != "missing"
+                row["status"] not in ("missing", "nas_deleted_trashed")
                 and row["item_type"] == item_type
                 and int(row["has_motion"] or 0) == hm
                 and int(row["size"]) == int(size)
@@ -272,14 +272,14 @@ class ProgressDB:
         if unchanged:
             return "unchanged"
 
-        # Only staged/on_device are truly in-flight; skipped_cloud/skipped_ignored/missing re-queue if genuinely changed.
+        # Only staged/on_device are truly in-flight; skipped_cloud/skipped_ignored/nas_deleted_trashed/missing re-queue if present/changed.
         # Guard UPDATE with explicit status predicate to prevent clobbering concurrent staged/on_device transition!
-        if row["status"] in ("pending", "backed_up", "failed", "skipped_cloud", "skipped_ignored", "missing"):
+        if row["status"] in ("pending", "backed_up", "failed", "skipped_cloud", "skipped_ignored", "nas_deleted_trashed", "missing"):
             cur = self.conn.execute(
                 "UPDATE items SET item_type=?, has_motion=?, size=?, mtime=?, paired_video_rel=?, paired_video_size=?, "
                 "paired_video_mtime=?, status='pending', batch_id=NULL, output_name=NULL, output_size=0, "
                 "error_msg=NULL, updated_at=? "
-                "WHERE id=? AND status IN ('pending', 'backed_up', 'failed', 'skipped_cloud', 'skipped_ignored', 'missing')",
+                "WHERE id=? AND status IN ('pending', 'backed_up', 'failed', 'skipped_cloud', 'skipped_ignored', 'nas_deleted_trashed', 'missing')",
                 (item_type, hm, size, mtime, paired_video_rel, paired_video_size, paired_video_mtime, now, row["id"]),
             )
             return "requeued" if cur.rowcount == 1 else "in_flight"

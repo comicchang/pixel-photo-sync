@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixel Photo Sync — Google Photos 极简同步与清理助手
 // @namespace    https://github.com/comicchang/pixel-photo-sync
-// @version      2.3.1
-// @description  支持断点续扫 + 本地详情缓存增量提速 + 免重扫自动加载缓存计划：① 打开即用群晖缓存计划（零等待）或增量/断点续扫 → ② 清理重复/旧静态图或一键「洗配额」（移旧入 60 天回收站并自动同步修剪清单与排 Pixel 重传）。
+// @version      2.4.0
+// @description  支持断点续扫 + 本地详情缓存增量提速 + 近 30 天 NAS 已删 5 秒秒扫同步进回收站 + 免重扫自动加载缓存计划：① 同步清理近 30 天群晖已删照片 → ② 增量/断点续扫清理重复或洗配额。
 // @author       pixel-photo-sync
 // @license      LicenseRef-MITNC-1.0
 // @homepageURL  https://github.com/comicchang/pixel-photo-sync
@@ -619,6 +619,159 @@
     };
   }
 
+  async function extractRecentCloudSlice(accountLabel, cutoffMs, onProgress, shouldAbort) {
+    if (!isMainLibraryRoot()) {
+      throw new Error(`请先点黄色按钮回到主图库首页 (${getUserPrefix() || ""}/) 再操作。`);
+    }
+    const signedInEmail = getSignedInEmail();
+    if (!signedInEmail) throw new Error("未读取到当前登录邮箱，请刷新页面。");
+    const cleanAccount = String(accountLabel || "").trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(cleanAccount)) throw new Error("当前邮箱未匹配到本地账号。");
+
+    const enrichCache = await loadEnrichCacheMap(signedInEmail);
+    const itemsByKey = new Map();
+    const seenPageIds = new Set();
+    let pageId = null;
+    let pageNum = 0;
+    let consecutiveOldPages = 0;
+    let sliceCompleteUntilMs = null;
+    const MAX_PAGES = 25;
+
+    onProgress(8, "⚡ 正在快速扫描近一个月云端记录...");
+    while (pageNum < MAX_PAGES) {
+      if (shouldAbort()) throw new Error("已中止快速扫描。");
+      pageNum += 1;
+      const data = await photosRpc("lcxiM", [pageId, null, 500, null, 1, 3], 1, 2000);
+      if (!Array.isArray(data)) throw new Error(`第 ${pageNum} 页返回异常。`);
+      const list = Array.isArray(data[0]) ? data[0] : [];
+      let pageHasRecent = false;
+      for (const raw of list) {
+        const mediaKey = raw?.[0];
+        if (!mediaKey || itemsByKey.has(mediaKey)) continue;
+        const tail = raw?.at?.(-1);
+        const isOwned =
+          Array.isArray(raw?.[7]) && raw[7].length > 0
+            ? raw[7].filter((sub) => Array.isArray(sub) && sub.includes(27)).length === 0
+            : false;
+        const liveMeta = tail?.[146008172];
+        const isLivePhoto = Array.isArray(liveMeta)
+          ? liveMeta.some((v) => v != null && v !== 0 && v !== false)
+          : Boolean(liveMeta);
+        const tsVal = raw?.[2] ?? null;
+        const createdVal = raw?.[5] ?? null;
+        if ((typeof tsVal === "number" && tsVal >= cutoffMs) || (typeof createdVal === "number" && createdVal >= cutoffMs)) {
+          pageHasRecent = true;
+        }
+        itemsByKey.set(mediaKey, {
+          mediaKey,
+          timestamp: tsVal,
+          timezoneOffset: raw?.[4] ?? null,
+          creationTimestamp: createdVal,
+          dedupKey: raw?.[3] ?? null,
+          resWidth: raw?.[1]?.[1] ?? null,
+          resHeight: raw?.[1]?.[2] ?? null,
+          isArchived: Boolean(raw?.[13]),
+          isFavorite: Boolean(tail?.[163238866]?.[0]),
+          duration: tail?.[76647426]?.[0] ?? null,
+          isLivePhoto,
+          livePhotoDuration: liveMeta?.[1] ?? null,
+          isOwned,
+        });
+      }
+      onProgress(Math.min(45, 10 + pageNum * 7), `⚡ 快速索引：已扫 ${itemsByKey.size} 条（第 ${pageNum} 页）...`);
+      const nextPage = data[1] || null;
+      if (!nextPage) {
+        sliceCompleteUntilMs = 0;
+        break;
+      }
+      if (!pageHasRecent && list.length > 0) {
+        consecutiveOldPages += 1;
+        if (consecutiveOldPages >= 2) {
+          sliceCompleteUntilMs = cutoffMs;
+          break;
+        }
+      } else {
+        consecutiveOldPages = 0;
+      }
+      if (seenPageIds.has(nextPage)) break;
+      seenPageIds.add(nextPage);
+      pageId = nextPage;
+      await sleep(60);
+    }
+
+    const allKeys = Array.from(itemsByKey.keys());
+    const uncachedKeys = [];
+    let cacheHits = 0;
+    for (const k of allKeys) {
+      const target = itemsByKey.get(k);
+      const cached = enrichCache[k];
+      if (cached && typeof cached.fileName === "string" && typeof cached.size === "number") {
+        target.fileName = cached.fileName;
+        target.size = cached.size;
+        target.takesUpSpace = cached.takesUpSpace ?? null;
+        target.spaceTaken = cached.spaceTaken ?? null;
+        target.isOriginalQuality = cached.isOriginalQuality ?? null;
+        cacheHits += 1;
+      } else {
+        uncachedKeys.push(k);
+      }
+    }
+
+    const BATCH = 2000;
+    const emptyFlags = [
+      null, null, null, null, null, null, null, null, null, null, null, null,
+      null, null, null, null, null, null, null, null, null, null, null, null,
+      [], null, null, null, null, null, null, null, null, null, null, [],
+    ];
+    let cacheDirty = false;
+    for (let i = 0; i < uncachedKeys.length; i += BATCH) {
+      if (shouldAbort()) throw new Error("已中止快速扫描。");
+      const chunk = uncachedKeys.slice(i, i + BATCH);
+      const req = [[[chunk.map((k) => [k])], [emptyFlags]]];
+      const resp = await photosRpc("EWgK9e", req, 1, 2000);
+      const details = resp?.[0]?.[1];
+      if (!Array.isArray(details)) throw new Error("快速扫描详情返回异常，已中止。");
+      for (const d of details) {
+        const mk = d?.[0];
+        const target = itemsByKey.get(mk);
+        const meta = d?.[1];
+        if (!target || !Array.isArray(meta)) continue;
+        const quotaTail = meta?.at?.(-1);
+        const fileName = typeof meta?.[3] === "string" && meta[3].trim() ? meta[3].trim() : null;
+        const sizeVal = typeof meta?.[9] === "number" && Number.isFinite(meta[9]) && meta[9] >= 0 && meta[9] < 1e12 ? meta[9] : null;
+        target.fileName = fileName;
+        target.size = sizeVal;
+        target.takesUpSpace = quotaTail?.[0] == null ? null : quotaTail[0] === 1;
+        target.spaceTaken = quotaTail?.[1] ?? null;
+        target.isOriginalQuality = quotaTail?.[2] === 2 ? true : quotaTail?.[2] === 1 ? false : null;
+        if (fileName !== null && sizeVal !== null) {
+          enrichCache[mk] = {
+            fileName,
+            size: sizeVal,
+            takesUpSpace: target.takesUpSpace,
+            spaceTaken: target.spaceTaken,
+            isOriginalQuality: target.isOriginalQuality,
+          };
+          cacheDirty = true;
+        }
+      }
+      onProgress(
+        50 + Math.round((Math.min(i + BATCH, uncachedKeys.length) / Math.max(1, uncachedKeys.length)) * 25),
+        `⚡ 匹配文件名：新增详情 ${Math.min(i + BATCH, uncachedKeys.length)}/${uncachedKeys.length}（缓存命中 ${cacheHits}）...`
+      );
+    }
+    if (cacheDirty) {
+      await saveEnrichCacheMap(signedInEmail, enrichCache);
+    }
+    return {
+      items: Array.from(itemsByKey.values()),
+      sliceCompleteUntilMs,
+      pageNum,
+      cacheHits,
+      fetchedNew: uncachedKeys.length,
+    };
+  }
+
   function downloadJson(payload) {
     const filename = `cloud_inventory_${payload.account}_${new Date().toISOString().slice(0, 10)}.json`;
     const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
@@ -646,11 +799,13 @@
 
     if (mode === "album") {
       const isReclaim = plan.plan_kind === "quota_reclaim";
-      if (!window.confirm(`账号：${signedInEmail} (${info.account})\n将 ${info.total} 项加入${isReclaim ? "洗配额" : "待删"}复核相册（不会删除任何照片），继续？`)) {
+      const isNasDel = plan.plan_kind === "nas_deletions";
+      const kindDesc = isNasDel ? "近 30 天 NAS 已删" : isReclaim ? "洗配额" : "待删";
+      if (!window.confirm(`账号：${signedInEmail} (${info.account})\n将 ${info.total} 项加入${kindDesc}复核相册（不会删除任何照片），继续？`)) {
         onProgress(0, "已取消。");
         return false;
       }
-      const albumPrefix = isReclaim ? "PixelSync-洗配额复核" : "PixelSync-待删复核";
+      const albumPrefix = isNasDel ? "PixelSync-NAS已删复核" : isReclaim ? "PixelSync-洗配额复核" : "PixelSync-待删复核";
       const albumName = `${albumPrefix}-${info.account}-${new Date().toISOString().slice(0, 10)}`;
       onProgress(10, `正在创建相册 "${albumName}"...`);
       const created = await photosRpc("OXvT9d", [albumName, null, 2], 1, 3000);
@@ -666,19 +821,22 @@
         onProgress(15 + Math.round((done / keys.length) * 85), `加入复核相册：${done} / ${keys.length}`);
         await sleep(1000);
       }
-      onProgress(100, `✅ 已建相册 "${albumName}"（${keys.length} 项，未删除）。抽查无误后点下方红色按钮移入回收站。`);
+      onProgress(100, `✅ 已建相册 "${albumName}"（${keys.length} 项，未删除）。抽查无误后即可移入回收站。`);
       return true;
     }
 
     if (mode === "trash" || mode === "restore") {
       const keys = plan.trash_dedup_keys;
       const isReclaim = plan.plan_kind === "quota_reclaim";
+      const isNasDel = plan.plan_kind === "nas_deletions";
       const label = mode === "trash" ? "移入 60 天回收站" : "从回收站还原";
       const extraHint =
         mode === "trash"
-          ? isReclaim
-            ? `\n（均已核验 NAS 只读原片字节存在；旧占空间云端副本进 60 天回收站后，将自动通知群晖排入 Pixel 1 重传免空间原画质版，释放约 ${info.reclaimSize}）`
-            : "\n（进入回收站保留 60 天，随时可点下方撤销还原）"
+          ? isNasDel
+            ? `\n（均已精确核验为近 ${plan.window_days || 30} 天内经群晖上传且 NAS 已删的照片；移入 60 天回收站，随时可点下方撤销还原）`
+            : isReclaim
+              ? `\n（均已核验 NAS 只读原片字节存在；旧占空间云端副本进 60 天回收站后，将自动通知群晖排入 Pixel 1 重传免空间原画质版，释放约 ${info.reclaimSize}）`
+              : "\n（进入回收站保留 60 天，随时可点下方撤销还原）"
           : "";
       if (
         !window.confirm(
@@ -881,6 +1039,38 @@
       window.location.href = `${getUserPrefix() || ""}/`;
     });
 
+    // === NAS DELETION SYNC AREA (Recent 30d pixel-uploaded only, 5-second fast scan!) ===
+    const nasDelArea = document.createElement("div");
+    Object.assign(nasDelArea.style, {
+      display: "none",
+      background: "#312322",
+      border: "1px solid #c55a4b",
+      borderRadius: "8px",
+      padding: "9px 10px",
+      marginBottom: "8px",
+    });
+    const nasDelInfo = document.createElement("div");
+    Object.assign(nasDelInfo.style, {
+      fontSize: "12px",
+      lineHeight: "1.45",
+      color: "#fad2cf",
+      whiteSpace: "pre-wrap",
+      marginBottom: "7px",
+    });
+    const nasDelTrashBtn = mkBtn("🗑️ 5秒秒扫移入 60 天回收站", "#c5221f");
+    const nasDelLinkRow = document.createElement("div");
+    Object.assign(nasDelLinkRow.style, { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" });
+    const nasDelAlbumLink = mkLinkBtn("先建复核相册（不删照片）", "#f6aea9");
+    const nasDelArchiveGoneLink = mkLinkBtn("归档已不在云端项", "#fde293");
+    nasDelArchiveGoneLink.style.display = "none";
+    const nasDelOpenTrashLink = mkLinkBtn("打开回收站查看", "#8ab4f8");
+    nasDelOpenTrashLink.style.display = "none";
+    nasDelOpenTrashLink.addEventListener("click", () => {
+      window.open(`${getUserPrefix() || ""}/trash`, "_blank");
+    });
+    nasDelLinkRow.append(nasDelAlbumLink, nasDelArchiveGoneLink, nasDelOpenTrashLink);
+    nasDelArea.append(nasDelInfo, nasDelTrashBtn, nasDelLinkRow);
+
     // === MAIN BUTTON 1: One-click Incremental / Resumable Scan ===
     const scanSyncBtn = mkBtn("① 增量扫描同步（缓存提速 + 支持断点续扫）", "#1a73e8");
     const discardCkptLink = mkLinkBtn("清除断点，从头重扫", "#9aa0a6");
@@ -1004,7 +1194,7 @@
     advBody.append(skipQuotaLabel, cachedPlanBtn, forceFullBtn, dlOnlyBtn, fileInput);
     advDetails.append(advSummary, advBody);
 
-    panel.append(header, settingsBox, statusCard, jumpBtn, scanSyncBtn, discardCkptLink, resultCard, cleanupArea, reclaimArea, undoBtn, barBg, abortBtn, logBox, advDetails);
+    panel.append(header, settingsBox, statusCard, jumpBtn, nasDelArea, scanSyncBtn, discardCkptLink, resultCard, cleanupArea, reclaimArea, undoBtn, barBg, abortBtn, logBox, advDetails);
     root.append(toggleBtn, panel);
     document.body.appendChild(root);
 
@@ -1014,6 +1204,7 @@
     let matchedAccount = null;
     let activePlan = null;
     let activeReclaimPlan = null;
+    let activeNasDelGoneIds = [];
     let pendingCheckpoint = null;
     let autoLoadedAccount = "";
     let albumCreatedForActivePlan = false;
@@ -1107,8 +1298,42 @@
       updateButtons();
     }
 
+    function renderNasDelStatus(acc) {
+      const cnt = Number(acc?.nas_deleted_pending_count || 0);
+      const bytes = Number(acc?.nas_deleted_pending_bytes || 0);
+      const wDays = Number(acc?.nas_deleted_window_days || 30);
+      const errMsg = String(acc?.nas_deleted_error || "");
+      activeNasDelGoneIds = [];
+      nasDelArchiveGoneLink.style.display = "none";
+      nasDelOpenTrashLink.style.display = "none";
+      if (errMsg) {
+        nasDelArea.style.display = "block";
+        nasDelInfo.style.color = "#fde293";
+        nasDelInfo.textContent = `⚠️ 近 ${wDays} 天 NAS 已删检测已保护熔断：${errMsg}`;
+        nasDelTrashBtn.style.display = "none";
+        nasDelAlbumLink.style.display = "none";
+        return;
+      }
+      if (cnt <= 0) {
+        nasDelArea.style.display = "none";
+        return;
+      }
+      nasDelArea.style.display = "block";
+      nasDelInfo.style.color = "#fad2cf";
+      nasDelInfo.textContent =
+        `🗑️ 近 ${wDays} 天 NAS 已删同步（仅限本系统上传）\n` +
+        `检测到 ${cnt} 项（${fmtSize(bytes)}）已从群晖删除，点下方按钮约 5 秒快速匹配并移入 60 天回收站。`;
+      nasDelTrashBtn.textContent = `🗑️ 5秒秒扫移入 60 天回收站（${cnt} 项）`;
+      nasDelTrashBtn.style.display = "block";
+      nasDelAlbumLink.style.display = "inline-block";
+    }
+
     function updateButtons() {
       const canApi = !busy && apiOnline && Boolean(matchedAccount);
+      const hasNasDel = Number(matchedAccount?.nas_deleted_pending_count || 0) > 0;
+      setBtnEnabled(nasDelTrashBtn, canApi && hasNasDel);
+      nasDelAlbumLink.disabled = !canApi || !hasNasDel;
+      nasDelArchiveGoneLink.disabled = !canApi || activeNasDelGoneIds.length === 0;
       setBtnEnabled(scanSyncBtn, canApi);
       setBtnEnabled(cachedPlanBtn, canApi);
       setBtnEnabled(forceFullBtn, canApi);
@@ -1191,6 +1416,7 @@
           `待传 ${fmtSize(acc.pending_bytes)} (${acc.pending_count}) | 已备 ${fmtSize(acc.backed_up_bytes)} | 已跳过 ${fmtSize(acc.skipped_cloud_bytes)}\n` +
           `${poolLine} | ${devLine}\n` +
           `群晖清单：${invDateShort}`;
+        renderNasDelStatus(acc);
         await loadSavedUndo(acc.name);
         pendingCheckpoint = await loadScanCheckpoint(email);
 
@@ -1372,6 +1598,148 @@
       await refreshStatus();
     }
 
+    async function runNasDeletionFlow(mode) {
+      if (!matchedAccount) return;
+      const email = getSignedInEmail();
+      const accName = matchedAccount.name;
+      setProgress(5, "正在向群晖核验近 30 天 NAS 已删列表...");
+      const candResp = await apiCall(apiUrl, apiToken, "POST", "/api/v1/nas-deletions-candidates", {
+        account: accName,
+        google_email: email,
+      });
+      const cands = candResp.candidates || [];
+      if (cands.length === 0) {
+        setProgress(100, "✨ 近 30 天内已无待同步清理的 NAS 已删照片。");
+        await refreshStatus();
+        return;
+      }
+      const wDays = Number(candResp.window_days || 30);
+      const minMtimeMs = Number(candResp.min_mtime_ms || Date.now() - wDays * 86400 * 1000);
+      const cutoffMs = Math.min(minMtimeMs, Date.now() - (wDays + 2) * 86400 * 1000) - 5 * 86400 * 1000;
+
+      const slice = await extractRecentCloudSlice(accName, cutoffMs, setProgress, () => abortFlag);
+      setProgress(80, `已快速扫描近一个月 ${slice.items.length} 条（${slice.pageNum} 页），正在精确匹配哈希文件名...`);
+      const planResp = await apiCall(
+        apiUrl,
+        apiToken,
+        "POST",
+        "/api/v1/plan-nas-deletions",
+        {
+          account: accName,
+          google_email: email,
+          items: slice.items,
+          slice_complete_until_ms: slice.sliceCompleteUntilMs,
+        },
+        120000
+      );
+      const planObj = planResp.plan;
+      const sum = planObj?.summary || {};
+      const totalToTrash = Number(sum.total_to_trash || 0);
+      const goneIds = Array.isArray(planObj?.already_gone_item_ids) ? planObj.already_gone_item_ids : [];
+      activeNasDelGoneIds = goneIds;
+
+      if (totalToTrash <= 0) {
+        if (goneIds.length > 0) {
+          nasDelInfo.style.color = "#fde293";
+          nasDelInfo.textContent =
+            `ℹ️ 这 ${goneIds.length} 项在 Google Photos 云端已不存在（可能已在手机/网页端手动删除）。\n` +
+            `点下方「归档已不在云端项」即可清除提示。`;
+          nasDelArchiveGoneLink.textContent = `归档已不在云端项（${goneIds.length} 项）`;
+          nasDelArchiveGoneLink.style.display = "inline-block";
+          setProgress(100, `扫描完成：云端匹配 0 项，${goneIds.length} 项已不在云端。`);
+        } else {
+          setProgress(100, `扫描完成（共扫 ${slice.items.length} 条）：未匹配到可安全移入回收站的云端副本（待核 ${sum.not_found_in_slice || 0} 项）。`);
+        }
+        updateButtons();
+        return;
+      }
+
+      if (mode === "album") {
+        await runCleanup(planObj, "album", setProgress, () => abortFlag);
+        return;
+      }
+
+      let ok = false;
+      try {
+        ok = await runCleanup(planObj, "trash", setProgress, () => abortFlag);
+      } catch (err) {
+        const partialCount = Number(err?.processedCount || 0);
+        if (partialCount > 0) {
+          const partialMediaKeys = (planObj.trash_media_keys || []).slice(0, partialCount);
+          const partialItemIds = Array.from(
+            new Set(
+              (planObj.actions || [])
+                .slice(0, partialCount)
+                .map((a) => Number(a?.nas_item_id || 0))
+                .filter((id) => id > 0)
+            )
+          );
+          await pruneServerInventoryQuietly(accName, partialMediaKeys);
+          if (partialItemIds.length > 0) {
+            try {
+              await apiCall(apiUrl, apiToken, "POST", "/api/v1/nas-deletions-ack", {
+                account: accName,
+                google_email: email,
+                item_ids: partialItemIds,
+              });
+            } catch (_) {
+              // best-effort partial ack
+            }
+          }
+        }
+        throw err;
+      }
+      if (!ok) return;
+
+      await gmSet(KEY_LAST_TRASHED_PREFIX + accName, JSON.stringify(planObj));
+      await loadSavedUndo(accName);
+      await pruneServerInventoryQuietly(accName, planObj.trash_media_keys || []);
+      const ackIds = Array.from(new Set([...(planObj.ack_item_ids || []), ...goneIds]));
+      await apiCall(apiUrl, apiToken, "POST", "/api/v1/nas-deletions-ack", {
+        account: accName,
+        google_email: email,
+        item_ids: ackIds,
+      });
+      activeNasDelGoneIds = [];
+      nasDelArchiveGoneLink.style.display = "none";
+      nasDelTrashBtn.style.display = "none";
+      nasDelAlbumLink.style.display = "none";
+      nasDelOpenTrashLink.style.display = "inline-block";
+      nasDelInfo.style.color = "#81c995";
+      nasDelInfo.textContent =
+        `✅ 已将 ${totalToTrash} 项近 ${wDays} 天 NAS 已删照片移入 Google Photos 60 天回收站` +
+        (goneIds.length > 0 ? `（另归档 ${goneIds.length} 项云端已无记录）` : "") +
+        `！`;
+      setProgress(100, `✅ 同步清理完成：${totalToTrash} 项已移入 60 天回收站（随时可点下方撤销还原）！`);
+      await refreshStatus();
+    }
+
+    nasDelTrashBtn.addEventListener("click", () => {
+      if (!matchedAccount) return;
+      runGuarded(() => runNasDeletionFlow("trash"));
+    });
+
+    nasDelAlbumLink.addEventListener("click", () => {
+      if (!matchedAccount) return;
+      runGuarded(() => runNasDeletionFlow("album"));
+    });
+
+    nasDelArchiveGoneLink.addEventListener("click", () => {
+      if (!matchedAccount || activeNasDelGoneIds.length === 0) return;
+      runGuarded(async () => {
+        const ids = activeNasDelGoneIds.slice();
+        await apiCall(apiUrl, apiToken, "POST", "/api/v1/nas-deletions-ack", {
+          account: matchedAccount.name,
+          google_email: getSignedInEmail(),
+          item_ids: ids,
+          reason: "nas_deleted_already_gone_in_cloud",
+        });
+        activeNasDelGoneIds = [];
+        setProgress(100, `✅ 已归档 ${ids.length} 项云端已不存在的记录。`);
+        await refreshStatus();
+      });
+    });
+
     // MAIN BUTTON 1: Incremental / Resumable Scan + Auto-Skip + Fresh Plans!
     scanSyncBtn.addEventListener("click", () => {
       if (!matchedAccount) return;
@@ -1487,12 +1855,25 @@
     undoBtn.addEventListener("click", () => {
       if (!lastTrashedPlan) return;
       runGuarded(async () => {
-        const ok = await runCleanup(lastTrashedPlan, "restore", setProgress, () => abortFlag);
+        const planCopy = lastTrashedPlan;
+        const ok = await runCleanup(planCopy, "restore", setProgress, () => abortFlag);
         if (ok && matchedAccount?.name) {
+          if (planCopy.plan_kind === "nas_deletions" && Array.isArray(planCopy.ack_item_ids) && planCopy.ack_item_ids.length > 0) {
+            try {
+              await apiCall(apiUrl, apiToken, "POST", "/api/v1/nas-deletions-restore", {
+                account: matchedAccount.name,
+                google_email: getSignedInEmail(),
+                item_ids: planCopy.ack_item_ids,
+              });
+            } catch (_) {
+              // best-effort DB sync
+            }
+          }
           await gmSet(KEY_LAST_TRASHED_PREFIX + matchedAccount.name, "");
           lastTrashedPlan = null;
           undoBtn.style.display = "none";
-          setLog("✅ 已从回收站全量还原！可点「① 一键扫描同步」刷新状态。");
+          setLog("✅ 已从回收站全量还原！");
+          await refreshStatus();
         }
       });
     });

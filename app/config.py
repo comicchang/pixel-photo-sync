@@ -76,6 +76,7 @@ class Config:
     api_lan_only: bool = True
     stage_workers: int = 3
     push_chunk_files: int = 25
+    delete_sync_window_days: int = 30
 
     def get_account(self, name: str) -> AccountProfile:
         for acc in self.accounts:
@@ -231,4 +232,5 @@ class Config:
             api_lan_only=_env_bool("API_LAN_ONLY", True),
             stage_workers=max(1, min(6, int(os.getenv("STAGE_WORKERS", "3")))),
             push_chunk_files=max(1, min(100, int(os.getenv("PUSH_CHUNK_FILES", "25")))),
+            delete_sync_window_days=max(0, min(365, int(os.getenv("DELETE_SYNC_WINDOW_DAYS", "30")))),
         )

@@ -34,6 +34,7 @@ CAMERA_STEM_RE = re.compile(
     re.IGNORECASE,
 )
 GENERIC_FALLBACK_STEMS = {"", "media", "sync", "image", "photo", "video"}
+PIXEL_SYNC_OUTPUT_RE = re.compile(r"_[0-9a-f]{10,16}\.[a-z0-9]+$", re.IGNORECASE)
 
 
 def extract_canonical_stem(filename: str) -> str:
@@ -78,6 +79,71 @@ def _dims_match_strict(w1: int | None, h1: int | None, w2: int | None, h2: int |
     if not w1 or not h1 or not w2 or not h2:
         return False
     return (w1 == w2 and h1 == h2) or (w1 == h2 and h1 == w2)
+
+
+def _normalize_raw_cloud_items(items: list[Any]) -> tuple[list[dict[str, Any]], set[str]]:
+    normalized: list[dict[str, Any]] = []
+    non_owned_dedup_keys: set[str] = set()
+    seen_media_keys: set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            raise ValueError("Corrupt cloud inventory: encountered non-object item entry")
+        # Fail-closed ownership: ONLY accept explicitly owned items (isOwned === True),
+        # while recording non-owned dedupKeys so XwAOJf never collateral-trashes partner-shared copies!
+        if it.get("isOwned") is not True:
+            dk_ro = str(it.get("dedupKey") or "").strip().rstrip("=")
+            if dk_ro:
+                non_owned_dedup_keys.add(dk_ro)
+            continue
+        mk = str(it.get("mediaKey") or "").strip()
+        if mk:
+            if mk in seen_media_keys:
+                raise ValueError(f"Corrupt cloud inventory: duplicate mediaKey {mk!r}")
+            seen_media_keys.add(mk)
+        fname = str(it.get("fileName") or it.get("filename") or "").strip()
+        ts = _normalize_ts_sec(it.get("timestamp"))
+        created = _normalize_ts_sec(it.get("creationTimestamp"))
+        tz_offset_ms = it.get("timezoneOffset")
+        try:
+            tz_offset_sec = int(tz_offset_ms) // 1000 if tz_offset_ms is not None else None
+        except (TypeError, ValueError):
+            tz_offset_sec = None
+        dur_ms = it.get("duration")
+        try:
+            dur_ms_f = float(dur_ms) if dur_ms is not None else None
+        except (TypeError, ValueError):
+            dur_ms_f = None
+        ext = Path(fname).suffix.lower()
+        is_live = it.get("isLivePhoto") is True
+        is_video = (not is_live) and (
+            (ext in (".mov", ".mp4", ".m4v", ".3gp"))
+            or (dur_ms_f is not None and dur_ms_f > 0 and ext not in (".gif", ".webp", ".heic", ".jpg", ".jpeg", ".png"))
+        )
+        dedup = str(it.get("dedupKey") or "").strip()
+        normalized.append(
+            {
+                "mediaKey": mk,
+                "dedupKey": dedup,
+                "dedupKeyNoPad": dedup.rstrip("="),
+                "fileName": fname,
+                "ext": ext,
+                "stem": extract_canonical_stem(fname) if fname else "",
+                "timestamp": ts,
+                "timezoneOffsetSec": tz_offset_sec,
+                "creationTimestamp": created,
+                "resWidth": int(it["resWidth"]) if it.get("resWidth") else None,
+                "resHeight": int(it["resHeight"]) if it.get("resHeight") else None,
+                "size": int(it["size"]) if it.get("size") else None,
+                "duration_ms": dur_ms_f,
+                "isLivePhoto": is_live,
+                "isVideo": is_video,
+                "takesUpSpace": it.get("takesUpSpace"),
+                "isOriginalQuality": it.get("isOriginalQuality"),
+                "isFavorite": it.get("isFavorite") is True,
+                "isOwned": True,
+            }
+        )
+    return normalized, non_owned_dedup_keys
 
 
 def _load_cloud_inventory(
@@ -126,67 +192,7 @@ def _load_cloud_inventory(
             f"Fail-closed: cloud inventory is stale/out-of-range ({age_days:.1f} days old, allowed <= {max_age_days} days); re-export before use!"
         )
 
-    normalized: list[dict[str, Any]] = []
-    non_owned_dedup_keys: set[str] = set()
-    seen_media_keys: set[str] = set()
-    for it in items:
-        if not isinstance(it, dict):
-            raise ValueError("Corrupt cloud inventory: encountered non-object item entry")
-        # Fail-closed ownership: ONLY accept explicitly owned items (isOwned === True),
-        # while recording non-owned dedupKeys so XwAOJf never collateral-trashes partner-shared copies!
-        if it.get("isOwned") is not True:
-            dk_ro = str(it.get("dedupKey") or "").strip().rstrip("=")
-            if dk_ro:
-                non_owned_dedup_keys.add(dk_ro)
-            continue
-        mk = str(it.get("mediaKey") or "").strip()
-        if mk:
-            if mk in seen_media_keys:
-                raise ValueError(f"Corrupt cloud inventory: duplicate mediaKey {mk!r}")
-            seen_media_keys.add(mk)
-        fname = str(it.get("fileName") or it.get("filename") or "").strip()
-        ts = _normalize_ts_sec(it.get("timestamp"))
-        created = _normalize_ts_sec(it.get("creationTimestamp"))
-        tz_offset_ms = it.get("timezoneOffset")
-        try:
-            tz_offset_sec = int(tz_offset_ms) // 1000 if tz_offset_ms is not None else None
-        except (TypeError, ValueError):
-            tz_offset_sec = None
-        dur_ms = it.get("duration")
-        try:
-            dur_ms_f = float(dur_ms) if dur_ms is not None else None
-        except (TypeError, ValueError):
-            dur_ms_f = None
-        ext = Path(fname).suffix.lower()
-        is_live = it.get("isLivePhoto") is True
-        is_video = (not is_live) and (
-            (ext in (".mov", ".mp4", ".m4v", ".3gp"))
-            or (dur_ms_f is not None and dur_ms_f > 0 and ext not in (".gif", ".webp", ".heic", ".jpg", ".jpeg", ".png"))
-        )
-        dedup = str(it.get("dedupKey") or "").strip()
-        normalized.append(
-            {
-                "mediaKey": str(it.get("mediaKey") or "").strip(),
-                "dedupKey": dedup,
-                "dedupKeyNoPad": dedup.rstrip("="),
-                "fileName": fname,
-                "ext": ext,
-                "stem": extract_canonical_stem(fname) if fname else "",
-                "timestamp": ts,
-                "timezoneOffsetSec": tz_offset_sec,
-                "creationTimestamp": created,
-                "resWidth": int(it["resWidth"]) if it.get("resWidth") else None,
-                "resHeight": int(it["resHeight"]) if it.get("resHeight") else None,
-                "size": int(it["size"]) if it.get("size") else None,
-                "duration_ms": dur_ms_f,
-                "isLivePhoto": is_live,
-                "isVideo": is_video,
-                "takesUpSpace": it.get("takesUpSpace"),
-                "isOriginalQuality": it.get("isOriginalQuality"),
-                "isFavorite": it.get("isFavorite") is True,
-                "isOwned": True,
-            }
-        )
+    normalized, non_owned_dedup_keys = _normalize_raw_cloud_items(items)
     meta["non_owned_dedup_keys"] = non_owned_dedup_keys
     return meta, normalized
 
@@ -890,7 +896,7 @@ def plan_quota_reclaim(
     # Index all non-missing, non-ignored local DB rows for this account by canonical stem
     local_rows = db.conn.execute(
         "SELECT id, status, rel_path, item_type, has_motion, size, mtime, paired_video_rel, paired_video_size "
-        "FROM items WHERE account=? AND status NOT IN ('missing', 'skipped_ignored')",
+        "FROM items WHERE account=? AND status NOT IN ('missing', 'skipped_ignored', 'nas_deleted_trashed')",
         (acc.name,),
     ).fetchall()
     local_by_stem: dict[str, list[Any]] = defaultdict(list)
@@ -1105,6 +1111,372 @@ def requeue_quota_reclaim_items(
         "in_flight": in_flight,
         "total_requested": len(clean_ids),
     }
+
+
+def _verify_nas_mount_healthy_for_deletions(acc: AccountProfile, db: ProgressDB) -> tuple[bool, str]:
+    """Fail-closed NAS mount health check before flagging any backed_up file as deleted on NAS."""
+    try:
+        if not acc.source_root.is_dir():
+            return False, f"source_root_missing:{acc.source_root}"
+        roots = [acc.source_root / sd for sd in acc.source_subdirs] if acc.source_subdirs else [acc.source_root]
+        for r in roots:
+            if not r.is_dir():
+                return False, f"source_subdir_missing:{r}"
+            has_entry = False
+            for entry in r.iterdir():
+                if not entry.name.startswith(".") and entry.name not in ("@eaDir", "#recycle"):
+                    has_entry = True
+                    break
+            if not has_entry:
+                return False, f"source_dir_empty:{r}"
+    except OSError as exc:
+        return False, f"source_io_error:{exc}"
+
+    # Also verify at least one known historical library file exists on disk (when library has >= 2 known files)
+    samples = db.conn.execute(
+        "SELECT rel_path FROM items WHERE account=? AND status IN ('backed_up', 'skipped_cloud') "
+        "ORDER BY mtime ASC LIMIT 10",
+        (acc.name,),
+    ).fetchall()
+    samples_new = db.conn.execute(
+        "SELECT rel_path FROM items WHERE account=? AND status IN ('backed_up', 'skipped_cloud') "
+        "ORDER BY mtime DESC LIMIT 10",
+        (acc.name,),
+    ).fetchall()
+    seen_paths: list[str] = []
+    for r in (*samples, *samples_new):
+        rp = str(r["rel_path"])
+        if rp not in seen_paths:
+            seen_paths.append(rp)
+    if len(seen_paths) >= 2:
+        any_present = False
+        for rp in seen_paths:
+            try:
+                if (acc.source_root / rp).is_file():
+                    any_present = True
+                    break
+            except OSError:
+                return False, f"source_stat_error:{rp}"
+        if not any_present:
+            return False, "source_mount_no_known_files_visible"
+    return True, ""
+
+
+def find_recent_nas_deleted_items(
+    cfg: Config,
+    db: ProgressDB,
+    acc: AccountProfile,
+    window_days: int | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """
+    Live NAS-disk check for recent (<= window_days) items that were uploaded by pixel-photo-sync
+    (`status='backed_up'` with a cryptographic SHA-1 `output_name`) and subsequently deleted on NAS.
+    Strictly excludes >window_days photos, `skipped_cloud` items, and partial Live Photo deletions,
+    and fails closed on unhealthy mounts or >50% missing ratio (when >=20 recent items).
+    """
+    w_days = int(cfg.delete_sync_window_days if window_days is None else window_days)
+    if w_days <= 0:
+        return {
+            "ok": True,
+            "enabled": False,
+            "window_days": 0,
+            "total_recent_backed_up": 0,
+            "candidates": [],
+            "total_bytes": 0,
+            "min_mtime_ms": None,
+            "error": "",
+        }
+
+    healthy, err = _verify_nas_mount_healthy_for_deletions(acc, db)
+    if not healthy:
+        return {
+            "ok": False,
+            "enabled": True,
+            "window_days": w_days,
+            "total_recent_backed_up": 0,
+            "candidates": [],
+            "total_bytes": 0,
+            "min_mtime_ms": None,
+            "error": err,
+        }
+
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - float(w_days) * 86400.0
+    rows = db.conn.execute(
+        "SELECT id, rel_path, item_type, has_motion, size, mtime, paired_video_rel, paired_video_size, "
+        "output_name, output_size, updated_at "
+        "FROM items "
+        "WHERE account=? AND status='backed_up' AND output_name IS NOT NULL AND output_name != '' "
+        "AND mtime >= ? AND updated_at >= ? "
+        "ORDER BY mtime DESC",
+        (acc.name, cutoff, cutoff),
+    ).fetchall()
+
+    candidates: list[dict[str, Any]] = []
+    total_checked = 0
+    for row in rows:
+        out_name = str(row["output_name"] or "").strip()
+        if not PIXEL_SYNC_OUTPUT_RE.search(out_name):
+            continue
+        total_checked += 1
+        main_path = acc.source_root / str(row["rel_path"])
+        try:
+            if main_path.exists():
+                continue
+            pv_rel = str(row["paired_video_rel"] or "").strip()
+            if pv_rel and (acc.source_root / pv_rel).exists():
+                # Fail-closed: paired Live Photo MOV still exists on NAS; do not delete cloud Motion Photo!
+                continue
+        except OSError as exc:
+            return {
+                "ok": False,
+                "enabled": True,
+                "window_days": w_days,
+                "total_recent_backed_up": total_checked,
+                "candidates": [],
+                "total_bytes": 0,
+                "min_mtime_ms": None,
+                "error": f"source_io_error:{exc}",
+            }
+
+        out_sz = int(row["output_size"] or 0) or (int(row["size"] or 0) + int(row["paired_video_size"] or 0))
+        candidates.append(
+            {
+                "item_id": int(row["id"]),
+                "rel_path": str(row["rel_path"]),
+                "item_type": str(row["item_type"]),
+                "output_name": out_name,
+                "output_size": out_sz,
+                "mtime": float(row["mtime"]),
+                "uploaded_at": float(row["updated_at"]),
+            }
+        )
+
+    # Circuit breaker: refuse mass-delete if >50% of recent uploads vanished simultaneously (e.g. accidental folder move)
+    if total_checked >= 20 and len(candidates) > total_checked * 0.50:
+        return {
+            "ok": False,
+            "enabled": True,
+            "window_days": w_days,
+            "total_recent_backed_up": total_checked,
+            "candidates": [],
+            "total_bytes": 0,
+            "min_mtime_ms": None,
+            "error": f"circuit_breaker_too_many_missing({len(candidates)}/{total_checked})",
+        }
+
+    total_bytes = sum(int(c["output_size"]) for c in candidates)
+    min_mtime_ms = int(min(c["mtime"] for c in candidates) * 1000) if candidates else None
+    return {
+        "ok": True,
+        "enabled": True,
+        "window_days": w_days,
+        "total_recent_backed_up": total_checked,
+        "candidates": candidates,
+        "total_bytes": total_bytes,
+        "min_mtime_ms": min_mtime_ms,
+        "error": "",
+    }
+
+
+def plan_nas_deletions(
+    cfg: Config,
+    db: ProgressDB,
+    acc: AccountProfile,
+    cloud_slice_items: list[dict[str, Any]],
+    out_dir: Path,
+    window_days: int | None = None,
+    slice_complete_until_ms: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """
+    Match live recent-window NAS-deleted pixel-photo-sync uploads against a fresh recent cloud slice
+    strictly by exact 64-bit SHA-1 `output_name`, `isOwned=True`, `takesUpSpace=False`, and
+    complete `dedupKey` disjointness. Moves ONLY verified pixel-photo-sync copies to 60-day Trash.
+    """
+    exp_email = str(acc.google_email or "").strip()
+    if not exp_email or "@" not in exp_email:
+        raise ValueError(
+            f"Fail-closed: account {acc.name!r} MUST configure a valid google_email in profiles.json before deletion sync!"
+        )
+
+    det = find_recent_nas_deleted_items(cfg, db, acc, window_days=window_days, now=now)
+    if not det["ok"]:
+        raise RuntimeError(f"Fail-closed NAS mount/safety check failed for {acc.name}: {det['error']}")
+
+    normalized, non_owned_dedup_keys = _normalize_raw_cloud_items(cloud_slice_items)
+
+    # Index owned zero-quota cloud items strictly by exact lowercase fileName
+    free_by_fname: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    any_by_fname: set[str] = set()
+    for ci in normalized:
+        fn_key = ci["fileName"].strip().lower()
+        if not fn_key:
+            continue
+        any_by_fname.add(fn_key)
+        if ci["takesUpSpace"] is False and ci["mediaKey"] and ci["dedupKey"]:
+            free_by_fname[fn_key].append(ci)
+
+    raw_actions: list[dict[str, Any]] = []
+    trashed_media_keys: set[str] = set()
+    already_gone_item_ids: list[int] = []
+    not_found_item_ids: list[int] = []
+    skipped_ambiguous = 0
+
+    for cand in det["candidates"]:
+        fn_key = cand["output_name"].strip().lower()
+        matches = free_by_fname.get(fn_key, [])
+        if len(matches) == 1:
+            ci = matches[0]
+            trashed_media_keys.add(ci["mediaKey"])
+            raw_actions.append(
+                {
+                    "reason": "nas_deleted_recent_pixel_upload",
+                    "stem": extract_canonical_stem(cand["output_name"]),
+                    "nas_item_id": cand["item_id"],
+                    "nas_rel_path": cand["rel_path"],
+                    "nas_mtime": cand["mtime"],
+                    "trash": {
+                        "mediaKey": ci["mediaKey"],
+                        "dedupKey": ci["dedupKey"],
+                        "fileName": ci["fileName"],
+                        "timestamp": ci["timestamp"],
+                        "size": ci["size"] or cand["output_size"],
+                        "isLivePhoto": ci["isLivePhoto"],
+                        "takesUpSpace": False,
+                        "isOriginalQuality": ci["isOriginalQuality"],
+                    },
+                }
+            )
+        elif len(matches) > 1:
+            skipped_ambiguous += 1
+        else:
+            not_found_item_ids.append(cand["item_id"])
+            # Only classify as already_gone when the scanned slice fully covers this item's mtime (+24h margin)
+            # AND no paid/other item with this exact output_name was seen.
+            if (
+                slice_complete_until_ms is not None
+                and cand["mtime"] * 1000.0 >= float(slice_complete_until_ms) + 86400_000.0
+                and fn_key not in any_by_fname
+            ):
+                already_gone_item_ids.append(cand["item_id"])
+
+    # Full dedupKey disjointness check against all non-selected & non-owned items in slice
+    protected_dedup_keys = set(non_owned_dedup_keys)
+    for ci in normalized:
+        if ci["mediaKey"] not in trashed_media_keys and ci["dedupKeyNoPad"]:
+            protected_dedup_keys.add(ci["dedupKeyNoPad"])
+
+    seen_trash_dk: set[str] = set()
+    safe_actions: list[dict[str, Any]] = []
+    skipped_dedup_collision = 0
+    for a in raw_actions:
+        dk_nopad = a["trash"]["dedupKey"].rstrip("=")
+        if dk_nopad in protected_dedup_keys or dk_nopad in seen_trash_dk:
+            skipped_dedup_collision += 1
+            continue
+        seen_trash_dk.add(dk_nopad)
+        safe_actions.append(a)
+
+    trash_bytes = sum(int(a["trash"].get("size") or 0) for a in safe_actions)
+    trash_media_keys = [a["trash"]["mediaKey"] for a in safe_actions]
+    trash_dedup_keys = [a["trash"]["dedupKey"] for a in safe_actions]
+    ack_item_ids = sorted({int(a["nas_item_id"]) for a in safe_actions})
+
+    plan_obj: dict[str, Any] = {
+        "plan_kind": "nas_deletions",
+        "account": acc.name,
+        "google_email": exp_email,
+        "window_days": det["window_days"],
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_epoch": int(time.time() if now is None else now),
+        "max_age_days": 1,
+        "cloud_slice_scanned": len(normalized),
+        "summary": {
+            "total_to_trash": len(safe_actions),
+            "manual_review_only": skipped_dedup_collision + skipped_ambiguous,
+            "by_reason": {"nas_deleted_recent_pixel_upload": len(safe_actions)},
+            "total_trash_bytes": trash_bytes,
+            "reclaim_quota_bytes": 0,
+            "nas_candidates_total": len(det["candidates"]),
+            "already_gone_in_cloud": len(already_gone_item_ids),
+            "not_found_in_slice": len(not_found_item_ids),
+            "skipped_dedup_collision": skipped_dedup_collision,
+            "skipped_ambiguous": skipped_ambiguous,
+        },
+        "ack_item_ids": ack_item_ids,
+        "already_gone_item_ids": sorted(set(already_gone_item_ids)),
+        "trash_media_keys": trash_media_keys,
+        "trash_dedup_keys": trash_dedup_keys,
+        "actions": safe_actions,
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
+    plan_path = out_dir / f"nas_deletions_plan_{acc.name}_{ts_tag}.json"
+    latest_path = out_dir / f"nas_deletions_plan_{acc.name}_latest.json"
+    raw_json = json.dumps(plan_obj, indent=2, ensure_ascii=False)
+    for target_p in (plan_path, latest_path):
+        tmp_p = target_p.with_suffix(".json.tmp")
+        tmp_p.write_text(raw_json, encoding="utf-8")
+        os.replace(tmp_p, target_p)
+
+    return {
+        "plan_path": str(plan_path),
+        "latest_path": str(latest_path),
+        "summary": plan_obj["summary"],
+        "plan": plan_obj,
+    }
+
+
+def ack_nas_deleted_items(
+    db: ProgressDB,
+    acc: AccountProfile,
+    item_ids: list[int],
+    reason: str = "nas_deleted_cloud_trashed",
+) -> dict[str, int]:
+    """Mark verified NAS-deleted items as `nas_deleted_trashed` after cloud Trash (or verified cloud absence)."""
+    clean_ids = sorted({int(x) for x in item_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0})
+    if not clean_ids:
+        return {"acked": 0, "total_requested": 0}
+    now = time.time()
+    acked = 0
+    for i in range(0, len(clean_ids), 200):
+        chunk = clean_ids[i : i + 200]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = db.conn.execute(
+            f"UPDATE items SET status='nas_deleted_trashed', error_msg=?, updated_at=? "
+            f"WHERE account=? AND status='backed_up' AND id IN ({placeholders})",
+            [reason[:240], now, acc.name, *chunk],
+        )
+        acked += cur.rowcount
+    db.conn.commit()
+    return {"acked": acked, "total_requested": len(clean_ids)}
+
+
+def restore_nas_deleted_items(
+    db: ProgressDB,
+    acc: AccountProfile,
+    item_ids: list[int],
+) -> dict[str, int]:
+    """Revert `nas_deleted_trashed` back to `backed_up` when user clicks Undo/Restore from Trash."""
+    clean_ids = sorted({int(x) for x in item_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0})
+    if not clean_ids:
+        return {"restored": 0, "total_requested": 0}
+    now = time.time()
+    restored = 0
+    for i in range(0, len(clean_ids), 200):
+        chunk = clean_ids[i : i + 200]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = db.conn.execute(
+            f"UPDATE items SET status='backed_up', error_msg=NULL, updated_at=? "
+            f"WHERE account=? AND status='nas_deleted_trashed' AND id IN ({placeholders})",
+            [now, acc.name, *chunk],
+        )
+        restored += cur.rowcount
+    db.conn.commit()
+    return {"restored": restored, "total_requested": len(clean_ids)}
 
 
 def _dedup_same_kind(

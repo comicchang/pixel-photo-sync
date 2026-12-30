@@ -16,10 +16,14 @@ from urllib.parse import parse_qs, urlparse
 from app.adb_ctrl import AdbController
 from app.cloud_sync import (
     _load_cloud_inventory,
+    ack_nas_deleted_items,
+    find_recent_nas_deleted_items,
     import_cloud_inventory,
     plan_cloud_cleanup,
+    plan_nas_deletions,
     plan_quota_reclaim,
     requeue_quota_reclaim_items,
+    restore_nas_deleted_items,
 )
 from app.config import AccountProfile, Config
 from app.db import ProgressDB
@@ -213,6 +217,7 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                         s = db.get_account_summary(acc.name)
                         by_st = s["by_status"]
                         inv_path = _find_latest_inventory(cfg.data_dir, acc.name)
+                        nas_del = find_recent_nas_deleted_items(cfg, db, acc)
                         accounts_out.append(
                             {
                                 "name": acc.name,
@@ -232,6 +237,10 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                                 "skipped_cloud_bytes": by_st.get("skipped_cloud", {}).get("src_bytes", 0),
                                 "failed_count": by_st.get("failed", {}).get("count", 0),
                                 "latest_inventory_exported_at": _read_inventory_exported_at(inv_path),
+                                "nas_deleted_window_days": int(nas_del.get("window_days") or 0),
+                                "nas_deleted_pending_count": len(nas_del.get("candidates") or []) if nas_del.get("ok") else 0,
+                                "nas_deleted_pending_bytes": int(nas_del.get("total_bytes") or 0) if nas_del.get("ok") else 0,
+                                "nas_deleted_error": "" if nas_del.get("ok") else str(nas_del.get("error") or ""),
                             }
                         )
                     active = db.get_active_batch()
@@ -268,6 +277,154 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                 if with_device:
                     payload["device"] = state.get_device_summary()
                 self._send_json(HTTPStatus.OK, payload)
+                return
+
+            if parsed.path == "/api/v1/nas-deletions-candidates":
+                try:
+                    body = self._read_json_body()
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        det = find_recent_nas_deleted_items(cfg, db, acc)
+                    finally:
+                        db.close()
+                    if not det["ok"]:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {
+                                "ok": False,
+                                "account": acc.name,
+                                "error": det["error"],
+                                "window_days": det["window_days"],
+                            },
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **det,
+                        },
+                    )
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/nas-deletions-candidates failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/plan-nas-deletions":
+                try:
+                    body = self._read_json_body(max_bytes=64 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    items_raw = body.get("items")
+                    if not isinstance(items_raw, list):
+                        raise ValueError("items must be a JSON array")
+                    slice_until = body.get("slice_complete_until_ms")
+                    slice_until_f = float(slice_until) if isinstance(slice_until, (int, float)) and not isinstance(slice_until, bool) else None
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = plan_nas_deletions(
+                            cfg=cfg,
+                            db=db,
+                            acc=acc,
+                            cloud_slice_items=items_raw,
+                            out_dir=cfg.data_dir / "cleanup",
+                            slice_complete_until_ms=slice_until_f,
+                        )
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            "summary": res["summary"],
+                            "plan_path": res["plan_path"],
+                            "plan": res["plan"],
+                        },
+                    )
+                except RuntimeError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/plan-nas-deletions failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/nas-deletions-ack":
+                try:
+                    body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    raw_ids = body.get("item_ids")
+                    if not isinstance(raw_ids, list):
+                        raise ValueError("item_ids must be a JSON array of integers")
+                    item_ids = [int(x) for x in raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+                    reason = str(body.get("reason") or "nas_deleted_cloud_trashed").strip() or "nas_deleted_cloud_trashed"
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = ack_nas_deleted_items(db, acc, item_ids, reason=reason)
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **res,
+                        },
+                    )
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/nas-deletions-ack failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/nas-deletions-restore":
+                try:
+                    body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    raw_ids = body.get("item_ids")
+                    if not isinstance(raw_ids, list):
+                        raise ValueError("item_ids must be a JSON array of integers")
+                    item_ids = [int(x) for x in raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = restore_nas_deleted_items(db, acc, item_ids)
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **res,
+                        },
+                    )
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/nas-deletions-restore failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {parsed.path}"})
@@ -601,6 +758,154 @@ def create_api_server(cfg: Config) -> ThreadingHTTPServer:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     log.exception("POST /api/v1/inventory-prune failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/nas-deletions-candidates":
+                try:
+                    body = self._read_json_body()
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        det = find_recent_nas_deleted_items(cfg, db, acc)
+                    finally:
+                        db.close()
+                    if not det["ok"]:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {
+                                "ok": False,
+                                "account": acc.name,
+                                "error": det["error"],
+                                "window_days": det["window_days"],
+                            },
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **det,
+                        },
+                    )
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/nas-deletions-candidates failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/plan-nas-deletions":
+                try:
+                    body = self._read_json_body(max_bytes=64 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    items_raw = body.get("items")
+                    if not isinstance(items_raw, list):
+                        raise ValueError("items must be a JSON array")
+                    slice_until = body.get("slice_complete_until_ms")
+                    slice_until_f = float(slice_until) if isinstance(slice_until, (int, float)) and not isinstance(slice_until, bool) else None
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = plan_nas_deletions(
+                            cfg=cfg,
+                            db=db,
+                            acc=acc,
+                            cloud_slice_items=items_raw,
+                            out_dir=cfg.data_dir / "cleanup",
+                            slice_complete_until_ms=slice_until_f,
+                        )
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            "summary": res["summary"],
+                            "plan_path": res["plan_path"],
+                            "plan": res["plan"],
+                        },
+                    )
+                except RuntimeError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/plan-nas-deletions failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/nas-deletions-ack":
+                try:
+                    body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    raw_ids = body.get("item_ids")
+                    if not isinstance(raw_ids, list):
+                        raise ValueError("item_ids must be a JSON array of integers")
+                    item_ids = [int(x) for x in raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+                    reason = str(body.get("reason") or "nas_deleted_cloud_trashed").strip() or "nas_deleted_cloud_trashed"
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = ack_nas_deleted_items(db, acc, item_ids, reason=reason)
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **res,
+                        },
+                    )
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/nas-deletions-ack failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
+                return
+
+            if parsed.path == "/api/v1/nas-deletions-restore":
+                try:
+                    body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                    acc = state.resolve_and_verify_account(
+                        str(body.get("account") or ""),
+                        str(body.get("google_email") or ""),
+                    )
+                    raw_ids = body.get("item_ids")
+                    if not isinstance(raw_ids, list):
+                        raise ValueError("item_ids must be a JSON array of integers")
+                    item_ids = [int(x) for x in raw_ids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+                    db = ProgressDB(cfg.db_path)
+                    try:
+                        res = restore_nas_deleted_items(db, acc, item_ids)
+                    finally:
+                        db.close()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "account": acc.name,
+                            "google_email": acc.google_email,
+                            **res,
+                        },
+                    )
+                except (KeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    log.exception("POST /api/v1/nas-deletions-restore failed")
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)[:300]})
                 return
 

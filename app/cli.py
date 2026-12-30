@@ -10,6 +10,7 @@ import exiftool
 
 from app.adb_ctrl import AdbController
 from app.cloud_sync import (
+    find_recent_nas_deleted_items,
     import_cloud_inventory,
     plan_cloud_cleanup,
     plan_quota_reclaim,
@@ -71,6 +72,12 @@ def cmd_status(cfg: Config, db: ProgressDB) -> None:
                 except OSError:
                     continue
         print(f"  Staging      : {staged_count} file(s), {_fmt_size(staged_bytes)}")
+        nas_del = find_recent_nas_deleted_items(cfg, db, acc)
+        if nas_del.get("ok") and nas_del.get("candidates"):
+            print(
+                f"  NAS-del({nas_del['window_days']}d) : {len(nas_del['candidates']):>6}  "
+                f"({_fmt_size(int(nas_del['total_bytes']))}) [waiting userscript sync]"
+            )
 
     active = db.get_active_batch()
     print("\n--- Active Batch ---")
@@ -224,6 +231,10 @@ def main() -> None:
     p_rq.add_argument("--account", required=True)
     p_rq.add_argument("--plan", default=None)
 
+    p_nd = sub.add_parser("nas-deletions", help="List recent (<=30d) pixel-uploaded items deleted on NAS (read-only)")
+    p_nd.add_argument("--account", required=True)
+    p_nd.add_argument("--days", type=_positive_int, default=None)
+
     args = parser.parse_args()
     cfg = Config.from_env()
     db = ProgressDB(cfg.db_path)
@@ -352,6 +363,10 @@ def main() -> None:
             if str(plan_obj.get("account") or "") != acc.name:
                 raise ValueError(f"Plan account mismatch: {plan_obj.get('account')!r} != {acc.name!r}")
             res = requeue_quota_reclaim_items(db, acc, list(plan_obj.get("requeue_item_ids") or []))
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.cmd == "nas-deletions":
+            acc = cfg.get_account(args.account)
+            res = find_recent_nas_deleted_items(cfg, db, acc, window_days=args.days)
             print(json.dumps(res, indent=2, ensure_ascii=False))
     except (KeyError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

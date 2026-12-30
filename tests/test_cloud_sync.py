@@ -2902,6 +2902,233 @@ class TestRedTeamRegressions(unittest.TestCase):
             self.assertEqual(res_changed, "requeued")
             disp.db.close()
 
+    def test_recent_30d_nas_deletion_sync_strict_bounds_and_safety_guards(self) -> None:
+        from app.cloud_sync import find_recent_nas_deleted_items
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = _make_account(root, "alice", uid=0, transport="adb")
+            src_dir = acc.source_root / "MobileBackup" / "iPhone" / "2026" / "12"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            acc_cfg = AccountProfile(
+                name=acc.name,
+                enabled=True,
+                source_root=acc.source_root,
+                source_subdirs=("MobileBackup",),
+                staging_dir=acc.staging_dir,
+                android_user_id=0,
+                profile_kind="primary",
+                profile_label="Owner",
+                pin_env="",
+                transport="adb",
+                device_sync_dir=acc.device_sync_dir,
+                google_email="alice@example.com",
+            )
+            cfg = _make_test_config(root, (acc_cfg,))
+            db = ProgressDB(cfg.db_path)
+            now = 1798600000.0
+            recent_ts = now - 5 * 86400.0
+            old_ts = now - 45 * 86400.0
+
+            # Keep 1 healthy existing file on NAS so mount health check passes
+            keep_file = src_dir / "IMG_KEEP.JPG"
+            keep_file.write_bytes(b"keep-bytes")
+            # Live Photo with HEIC deleted but paired MOV STILL on NAS -> MUST fail closed (NOT deleted)
+            partial_mov = src_dir / "IMG_PARTIAL.MOV"
+            partial_mov.write_bytes(b"mov-still-here")
+
+            def _ins(rel: str, itype: str, st: str, mtime: float, upd: float, out_name: str | None, pv_rel: str | None = None) -> int:
+                db.conn.execute(
+                    "INSERT INTO items(account, rel_path, item_type, has_motion, size, mtime, paired_video_rel, paired_video_size, "
+                    "status, output_name, output_size, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("alice", rel, itype, 1 if itype == "live_photo" else 0, 1024, mtime, pv_rel, 2048 if pv_rel else 0, st, out_name, 1024, upd, upd),
+                )
+                return int(db.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            _ins("MobileBackup/iPhone/2026/12/IMG_KEEP.JPG", "photo", "backed_up", recent_ts, recent_ts, "iPhone_2026_12_IMG_KEEP_1111111111111111.jpg")
+            id_gone = _ins("MobileBackup/iPhone/2026/12/Screenshot_TEMP.PNG", "photo", "backed_up", recent_ts, recent_ts, "iPhone_2026_12_Screenshot_TEMP_2222222222222222.png")
+            # Old photo (>30d mtime) uploaded today -> MUST be excluded!
+            _ins("MobileBackup/iPhone/2026/12/IMG_OLD_CAPTURE.JPG", "photo", "backed_up", old_ts, recent_ts, "iPhone_2026_12_IMG_OLD_CAPTURE_3333333333333333.jpg")
+            # Recent photo uploaded >30d ago -> MUST be excluded!
+            _ins("MobileBackup/iPhone/2026/12/IMG_OLD_UPLOAD.JPG", "photo", "backed_up", recent_ts, old_ts, "iPhone_2026_12_IMG_OLD_UPLOAD_4444444444444444.jpg")
+            # skipped_cloud (not uploaded by us) -> MUST be excluded!
+            _ins("MobileBackup/iPhone/2026/12/IMG_SKIP_CLOUD.JPG", "photo", "skipped_cloud", recent_ts, recent_ts, "iPhone_2026_12_IMG_SKIP_CLOUD_5555555555555555.jpg")
+            # Live Photo with paired MOV still present -> MUST be excluded!
+            _ins(
+                "MobileBackup/iPhone/2026/12/IMG_PARTIAL.HEIC",
+                "live_photo",
+                "backed_up",
+                recent_ts,
+                recent_ts,
+                "iPhone_2026_12_IMG_PARTIAL_6666666666666666.heic",
+                pv_rel="MobileBackup/iPhone/2026/12/IMG_PARTIAL.MOV",
+            )
+            db.commit()
+
+            det = find_recent_nas_deleted_items(cfg, db, acc_cfg, window_days=30, now=now)
+            self.assertTrue(det["ok"], det)
+            self.assertEqual([c["item_id"] for c in det["candidates"]], [id_gone])
+
+            # Deleting the paired MOV too now makes the Live Photo eligible
+            partial_mov.unlink()
+            det2 = find_recent_nas_deleted_items(cfg, db, acc_cfg, window_days=30, now=now)
+            self.assertTrue(det2["ok"])
+            self.assertEqual(len(det2["candidates"]), 2)
+
+            # Circuit breaker: >=20 recent items with >50% vanished simultaneously MUST fail closed!
+            for idx in range(22):
+                _ins(
+                    f"MobileBackup/iPhone/2026/12/IMG_MASS_{idx:02d}.JPG",
+                    "photo",
+                    "backed_up",
+                    recent_ts,
+                    recent_ts,
+                    f"iPhone_2026_12_IMG_MASS_{idx:02d}_{idx:016x}.jpg",
+                )
+            db.commit()
+            det_cb = find_recent_nas_deleted_items(cfg, db, acc_cfg, window_days=30, now=now)
+            self.assertFalse(det_cb["ok"])
+            self.assertIn("circuit_breaker_too_many_missing", det_cb["error"])
+            self.assertEqual(det_cb["candidates"], [])
+
+            # Unmounted / empty source dir MUST fail closed!
+            keep_file.unlink()
+            det_unmount = find_recent_nas_deleted_items(cfg, db, acc_cfg, window_days=30, now=now)
+            self.assertFalse(det_unmount["ok"])
+            db.close()
+
+    def test_nas_deletion_sync_api_plan_ack_restore_and_requeue_on_nas_return(self) -> None:
+        from dataclasses import replace
+        import threading
+        import urllib.request
+        from app.api_server import create_api_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acc = AccountProfile(
+                name="alice",
+                enabled=True,
+                source_root=root / "src" / "alice",
+                source_subdirs=("MobileBackup",),
+                staging_dir=root / "staging" / "alice",
+                android_user_id=0,
+                profile_kind="primary",
+                profile_label="Owner",
+                pin_env="",
+                transport="adb",
+                device_sync_dir="/sdcard/DCIM/PixelSync_alice",
+                google_email="alice@example.com",
+            )
+            src_dir = acc.source_root / "MobileBackup" / "Screenshots"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "keep.jpg").write_bytes(b"still-here")
+
+            cfg = replace(_make_test_config(root, (acc,)), api_enabled=True, api_host="127.0.0.1", api_port=0, api_token="tok-del", api_lan_only=True)
+            db = ProgressDB(cfg.db_path)
+            now = time.time()
+            recent_ts = now - 2 * 86400.0
+
+            def _ins(rel: str, out_name: str, sz: int = 2048) -> int:
+                db.conn.execute(
+                    "INSERT INTO items(account, rel_path, item_type, has_motion, size, mtime, status, output_name, output_size, created_at, updated_at) "
+                    "VALUES('alice', ?, 'photo', 0, ?, ?, 'backed_up', ?, ?, ?, ?)",
+                    (rel, sz, recent_ts, out_name, sz, recent_ts, recent_ts),
+                )
+                return int(db.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            _ins("MobileBackup/Screenshots/keep.jpg", "Screenshots_keep_0000000000000001.jpg")
+            id_match = _ins("MobileBackup/Screenshots/tmp1.png", "Screenshots_tmp1_aaaa1111bbbb2222.png")
+            id_paid = _ins("MobileBackup/Screenshots/paid.png", "Screenshots_paid_cccc3333dddd4444.png")
+            id_dk_col = _ins("MobileBackup/Screenshots/col.png", "Screenshots_col_eeee5555ffff6666.png")
+            id_gone = _ins("MobileBackup/Screenshots/already_gone.png", "Screenshots_already_gone_7777888899990000.png")
+            db.commit()
+            db.close()
+
+            server = create_api_server(cfg)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                def req(method: str, path: str, body: dict | None = None):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    headers = {"Authorization": "Bearer tok-del"}
+                    if data is not None:
+                        headers["Content-Type"] = "application/json"
+                    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                # 1) /api/v1/status reports 4 recent NAS-deleted candidates
+                code, st = req("GET", "/api/v1/status?with_device=0")
+                self.assertEqual(code, 200)
+                self.assertEqual(st["accounts"][0]["nas_deleted_pending_count"], 4)
+
+                # 2) /api/v1/nas-deletions-candidates lists all 4 live
+                code, cands = req("POST", "/api/v1/nas-deletions-candidates", {"account": "alice", "google_email": "alice@example.com"})
+                self.assertEqual(code, 200)
+                self.assertEqual(len(cands["candidates"]), 4)
+
+                # 3) /api/v1/plan-nas-deletions enforces exact output_name + takesUpSpace=False + isOwned=True + dedupKey disjointness!
+                slice_items = [
+                    # Exact pixel-uploaded match -> SHOULD TRASH
+                    {"mediaKey": "mk_ok", "dedupKey": "dk_ok=", "fileName": "Screenshots_tmp1_aaaa1111bbbb2222.png", "timestamp": int(recent_ts * 1000), "size": 2048, "takesUpSpace": False, "isOwned": True},
+                    # Paid copy (takesUpSpace=True) -> MUST NOT TRASH
+                    {"mediaKey": "mk_paid", "dedupKey": "dk_paid=", "fileName": "Screenshots_paid_cccc3333dddd4444.png", "timestamp": int(recent_ts * 1000), "size": 2048, "takesUpSpace": True, "isOwned": True},
+                    # DedupKey collision with a non-owned partner-shared item -> MUST NOT TRASH!
+                    {"mediaKey": "mk_col", "dedupKey": "dk_shared=", "fileName": "Screenshots_col_eeee5555ffff6666.png", "timestamp": int(recent_ts * 1000), "size": 2048, "takesUpSpace": False, "isOwned": True},
+                    {"mediaKey": "mk_partner", "dedupKey": "dk_shared", "fileName": "partner.png", "timestamp": int(recent_ts * 1000), "size": 2048, "takesUpSpace": False, "isOwned": False},
+                ]
+                code, plan_resp = req(
+                    "POST",
+                    "/api/v1/plan-nas-deletions",
+                    {
+                        "account": "alice",
+                        "google_email": "alice@example.com",
+                        "items": slice_items,
+                        "slice_complete_until_ms": (now - 35 * 86400.0) * 1000.0,
+                    },
+                )
+                self.assertEqual(code, 200)
+                plan = plan_resp["plan"]
+                self.assertEqual(plan["plan_kind"], "nas_deletions")
+                self.assertEqual(plan["trash_media_keys"], ["mk_ok"])
+                self.assertEqual(plan["ack_item_ids"], [id_match])
+                self.assertEqual(plan["already_gone_item_ids"], [id_gone])
+                self.assertEqual(plan["summary"]["skipped_dedup_collision"], 1)
+
+                # 4) Ack trashed + already_gone items -> pending count drops from 4 to 2
+                code, ack_resp = req(
+                    "POST",
+                    "/api/v1/nas-deletions-ack",
+                    {"account": "alice", "google_email": "alice@example.com", "item_ids": [id_match, id_gone]},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(ack_resp["acked"], 2)
+                _, st2 = req("GET", "/api/v1/status?with_device=0")
+                self.assertEqual(st2["accounts"][0]["nas_deleted_pending_count"], 2)
+
+                # 5) Undo / restore reverts id_match from nas_deleted_trashed back to backed_up
+                code, rest_resp = req(
+                    "POST",
+                    "/api/v1/nas-deletions-restore",
+                    {"account": "alice", "google_email": "alice@example.com", "item_ids": [id_match]},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(rest_resp["restored"], 1)
+                _, st3 = req("GET", "/api/v1/status?with_device=0")
+                self.assertEqual(st3["accounts"][0]["nas_deleted_pending_count"], 3)
+
+                # 6) If a nas_deleted_trashed file is later restored onto NAS (e.g. from #recycle), upsert_discovered re-queues it!
+                db2 = ProgressDB(cfg.db_path)
+                res_re = db2.upsert_discovered("alice", "MobileBackup/Screenshots/already_gone.png", "photo", 2048, recent_ts)
+                self.assertEqual(res_re, "requeued")
+                row_re = db2.conn.execute("SELECT status FROM items WHERE id=?", (id_gone,)).fetchone()
+                self.assertEqual(row_re["status"], "pending")
+                db2.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

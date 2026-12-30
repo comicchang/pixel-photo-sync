@@ -90,15 +90,15 @@ def _load_known_signatures(
         "FROM items WHERE account = ?",
         (account,),
     ).fetchall():
-        # Exclude 'missing' rows from `known` so if the file reappears unchanged, scan immediately re-queues it!
-        if row["status"] != "missing":
+        # Exclude 'missing' / 'nas_deleted_trashed' rows from `known` so if a deleted file is restored on NAS, scan re-queues it!
+        if row["status"] not in ("missing", "nas_deleted_trashed"):
             known[row["rel_path"]] = (int(row["size"]), float(row["mtime"]))
         if row["status"] in ("staged", "on_device"):
             in_flight_rels.add(row["rel_path"])
         if row["paired_video_rel"]:
             paired_videos[row["paired_video_rel"]] = (row["rel_path"], row["status"])
             img_to_paired_info[row["rel_path"]] = (row["paired_video_rel"], row["status"])
-            if row["status"] != "missing":
+            if row["status"] not in ("missing", "nas_deleted_trashed"):
                 known[row["paired_video_rel"]] = (
                     int(row["paired_video_size"] or 0),
                     float(row["paired_video_mtime"] or 0.0),
